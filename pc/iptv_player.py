@@ -7,8 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
+from types import SimpleNamespace
 
-VERSION = 4
+VERSION = 5
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -35,6 +36,7 @@ PREFIX = re.compile(r"^\W*(?:DE|NL|EN)(?![A-Za-z])\s*[^\w\s]+\s*|\s*[\[(|](?:DE|
 BG, PANEL, ICE, ACCENT, FOCUS = "#0a1422", "#101f33", "#9fe3ff", "#2d6f9e", "#1ea4e4"
 TEXT, MUTED, HEART, GREEN = "#e6f4ff", "#7f93ab", "#ff3355", "#5dff9a"
 KEY = "#ff00fe"  # diese Farbe wird im Overlay durchsichtig
+CLEAR = "#010203"  # ebenso in der Vollbild-Leiste (fast schwarz, damit keine bunten Ränder bleiben)
 FONT = ("Segoe UI", 10)
 LIMIT = 3000
 DAYS = "Montag Dienstag Mittwoch Donnerstag Freitag Samstag Sonntag".split()
@@ -311,8 +313,8 @@ def button(master, text, command, accent=False, **kw):
 
 class Slider(tk.Canvas):
     """Schlanker Regler mit rundem Knopf, Werte von 0 bis 1."""
-    def __init__(self, master, command, value=0.0, width=160, live=False):
-        super().__init__(master, width=width, height=24, bg=BG, highlightthickness=0, cursor="hand2")
+    def __init__(self, master, command, value=0.0, width=160, live=False, bg=BG):
+        super().__init__(master, width=width, height=24, bg=bg, highlightthickness=0, cursor="hand2")
         self.command, self.value, self.dragging, self.live = command, value, False, live
         self.bind("<Configure>", lambda e: self.draw())
         self.bind("<Button-1>", self.drag)
@@ -339,9 +341,9 @@ class Slider(tk.Canvas):
         self.delete("all")
         end = max(20, self.winfo_width() - 10)
         x = 10 + (end - 10) * self.value
-        self.create_line(10, 12, end, 12, width=6, fill="#24384f", capstyle="round")
+        self.create_line(10, 12, end, 12, width=8, fill="#24384f", capstyle="round")
         if self.value > 0:
-            self.create_line(10, 12, x, 12, width=6, fill=FOCUS, capstyle="round")
+            self.create_line(10, 12, x, 12, width=8, fill=FOCUS, capstyle="round")
         self.create_oval(x - 8, 4, x + 8, 20, fill="white", outline="")
 
 
@@ -417,6 +419,12 @@ class App(tk.Tk):
         self.bind("<space>", self.space)
         self.bind("<Left>", lambda e: self.jump(-10) if self.full else None)
         self.bind("<Right>", lambda e: self.jump(30) if self.full else None)
+        for window in (self.osd, self.center.win):
+            window.bind("<Escape>", lambda e: self.back())
+            window.bind("<F11>", lambda e: self.fullscreen())
+            window.bind("<space>", self.space)
+            window.bind("<Left>", lambda e: self.jump(-10))
+            window.bind("<Right>", lambda e: self.jump(30))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.show_home()
         self.after(50, self.poll)
@@ -765,7 +773,8 @@ class App(tk.Tk):
         right = self.right = tk.Frame(root, bg=BG)
         right.grid(row=1, column=2, sticky="nsew", padx=(0, 8))
         self.bar = tk.Frame(right, bg=BG)
-        self.build_controls()
+        self.controls_below = self.build_controls(self.bar, BG)
+        self.build_osd()
         self.stage = tk.Frame(right, bg=BG)
         self.stage.pack(side="top", fill="both", expand=True)
         self.video = tk.Frame(self.stage, bg="black")
@@ -783,28 +792,60 @@ class App(tk.Tk):
         self.footer = tk.Label(root, textvariable=self.status, bg=BG, fg=MUTED, anchor="w")
         self.footer.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=3)
 
-    def build_controls(self):
-        line = tk.Frame(self.bar, bg=BG)
+    def build_controls(self, master, bg):
+        c = SimpleNamespace()
+        line = tk.Frame(master, bg=bg)
         line.pack(fill="x")
-        self.elapsed = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT)
-        self.elapsed.pack(side="left")
-        self.total = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT)
-        self.total.pack(side="right")
-        self.timeline = Slider(line, self.seek)
-        self.timeline.pack(side="left", fill="x", expand=True, padx=6)
-        buttons = tk.Frame(self.bar, bg=BG)
+        c.elapsed = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT, padx=6)
+        c.elapsed.pack(side="left")
+        c.total = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT, padx=6)
+        c.total.pack(side="right")
+        c.timeline = Slider(line, self.seek, bg=bg)
+        c.timeline.pack(side="left", fill="x", expand=True, padx=6)
+        buttons = tk.Frame(master, bg=bg)
         buttons.pack(fill="x", pady=(4, 0))
         for text, action in (("⏯", self.toggle_pause), ("⏹", self.stop_button),
                              ("-10 s", lambda: self.jump(-10)), ("+30 s", lambda: self.jump(30))):
-            button(buttons, text, action).pack(side="left", padx=2)
-        self.full_button = button(buttons, "⛶ Vollbild", self.fullscreen)
-        self.full_button.pack(side="right")
-        self.shrink_icon = ImageTk.PhotoImage(self.draw_shrink_icon())
-        sound = tk.Frame(self.bar, bg=BG)
+            b = button(buttons, text, action)
+            b.config(highlightbackground=bg)
+            b.pack(side="left", padx=2)
+        c.full_button = button(buttons, "⛶ Vollbild", self.fullscreen)
+        c.full_button.config(highlightbackground=bg)
+        c.full_button.pack(side="right")
+        sound = tk.Frame(master, bg=bg)
         sound.pack(fill="x", pady=(4, 0))
-        tk.Label(sound, text="🔊", bg=BG, fg=TEXT).pack(side="left")
-        self.loudness = Slider(sound, self.set_volume, 0.8, 200, live=True)
-        self.loudness.pack(side="left", padx=6)
+        tk.Label(sound, text="🔊", bg=BG, fg=TEXT, padx=4).pack(side="left")
+        c.loudness = Slider(sound, self.set_volume, self.volume, 200, live=True, bg=bg)
+        c.loudness.pack(side="left", padx=6)
+        return c
+
+    def build_osd(self):
+        self.osd = tk.Toplevel(self)
+        self.osd.withdraw()
+        self.osd.overrideredirect(True)
+        self.osd.transient(self)
+        self.osd.configure(bg=CLEAR)
+        try:
+            self.osd.attributes("-transparentcolor", CLEAR)
+        except tk.TclError:
+            pass
+        inner = tk.Frame(self.osd, bg=CLEAR)
+        inner.pack(fill="both", expand=True, padx=20, pady=(0, 14))
+        self.full_controls = self.build_controls(inner, CLEAR)
+        self.shrink_icon = ImageTk.PhotoImage(self.draw_shrink_icon())
+        self.full_controls.full_button.config(image=self.shrink_icon)
+
+    def show_osd(self):
+        x, y = self.video.winfo_rootx(), self.video.winfo_rooty()
+        w, h = self.video.winfo_width(), self.video.winfo_height()
+        height = self.osd.winfo_reqheight()
+        self.osd.geometry(f"{w}x{height}+{x}+{y + h - height}")
+        if self.osd.state() == "withdrawn":
+            self.osd.deiconify()
+        self.osd.lift()
+
+    def controls(self):
+        return self.controls_below, self.full_controls
 
     @staticmethod
     def draw_shrink_icon():
@@ -817,7 +858,7 @@ class App(tk.Tk):
                 for box in (((28, 6), (39, 39)), ((6, 28), (39, 39))):
                     (ax, ay), (bx, by) = flip(*box[0]), flip(*box[1])
                     draw.rectangle((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)), fill="white")
-        return image.resize((24, 24), Image.LANCZOS)
+        return image.resize((16, 16), Image.LANCZOS)
 
     def open(self, kind):
         self.leave_video()
@@ -1020,7 +1061,7 @@ class App(tk.Tk):
         else:
             self.video.pack_forget()
             self.preview.pack(fill="both", expand=True)
-        if self.playing:
+        if self.playing and not self.full:
             self.bar.pack(side="bottom", fill="x", before=self.stage, pady=4)
         else:
             self.bar.pack_forget()
@@ -1361,6 +1402,8 @@ class App(tk.Tk):
 
     def set_volume(self, value):
         self.volume = value
+        for c in self.controls():
+            c.loudness.set(value)
         if self.player:
             self.player.audio_set_volume(int(value * 100))
 
@@ -1412,9 +1455,11 @@ class App(tk.Tk):
             self.retries += 1
             self.connect()
             return
-        self.elapsed.config(text=clock(pos if pos > 0 else self.good))
-        self.total.config(text=clock(self.duration) if self.duration else "Live")
-        self.timeline.set((pos if pos > 0 else self.good) / self.duration if self.duration else 0)
+        now_at = pos if pos > 0 else self.good
+        for c in self.controls():
+            c.elapsed.config(text=clock(now_at))
+            c.total.config(text=clock(self.duration) if self.duration else "Live")
+            c.timeline.set(now_at / self.duration if self.duration else 0)
 
     def draw_signs(self, stalled, message):
         visible = self.video.winfo_ismapped() and self.state() != "iconic" and bool(str(self.tk.call("focus", "-displayof", ".")))
@@ -1441,7 +1486,8 @@ class App(tk.Tk):
             c.delete("all")
             c.create_rectangle(1, 1, 378, 44, fill=PANEL, outline=ICE)
             c.create_text(190, 23, text=message, fill="white", font=("Segoe UI", 11))
-            self.banner.show(x + w // 2 - 190, y + h - 70)
+            above = self.osd.winfo_reqheight() + 50 if self.full else 70
+            self.banner.show(x + w // 2 - 190, y + h - above)
         else:
             self.banner.hide()
 
@@ -1457,6 +1503,7 @@ class App(tk.Tk):
             for part in parts:
                 part.grid_remove()
             self.right.grid(row=0, column=0, rowspan=3, columnspan=3, sticky="nsew", padx=0)
+            self.bar.pack_forget()
             self.mouse = None
         else:
             self.right.grid(row=1, column=2, rowspan=1, columnspan=1, sticky="nsew", padx=(0, 8))
@@ -1464,9 +1511,9 @@ class App(tk.Tk):
                 part.grid()
             if self.kind == "Favoriten":
                 self.cats.grid_remove()
+            self.osd.withdraw()
             self.video.config(cursor="")
             self.panel()
-        self.full_button.config(image=self.shrink_icon if self.full else "")
         self.attributes("-fullscreen", self.full)
         self.video.focus_set()
 
@@ -1481,6 +1528,22 @@ class App(tk.Tk):
         elif self.screen == "browse":
             self.show_home()
 
+    def update_osd(self):
+        """Im Vollbild: Leiste bei Mausbewegung zeigen, nach 5 Sekunden ausblenden."""
+        mouse = self.winfo_pointerxy()
+        shown = self.osd.state() != "withdrawn"
+        over = shown and mouse[1] >= self.osd.winfo_rooty()
+        c = self.full_controls
+        if mouse != self.mouse or over or self.paused or c.timeline.dragging or c.loudness.dragging:
+            self.mouse, self.moved_at = mouse, time.monotonic()
+        wanted = time.monotonic() - self.moved_at < 5
+        active = self.state() != "iconic" and bool(str(self.tk.call("focus", "-displayof", ".")))
+        if wanted and active:
+            self.show_osd()
+        elif shown:
+            self.osd.withdraw()
+        self.video.config(cursor="" if wanted else "none")
+
     def tick(self):
         self.ticks += 1
         self.watch()
@@ -1489,17 +1552,7 @@ class App(tk.Tk):
             if self.playing:
                 self.remember(self.playing, self.good, self.duration)
         if self.full:
-            mouse = self.winfo_pointerxy()
-            over = self.bar.winfo_ismapped() and mouse[1] >= self.bar.winfo_rooty()
-            busy = self.timeline.dragging or self.loudness.dragging or self.paused
-            if mouse != self.mouse or over or busy:
-                self.mouse, self.moved_at = mouse, time.monotonic()
-                if not self.bar.winfo_ismapped():
-                    self.bar.pack(side="bottom", fill="x", before=self.stage, pady=4)
-                    self.video.config(cursor="")
-            elif self.bar.winfo_ismapped() and time.monotonic() - self.moved_at > 5:
-                self.bar.pack_forget()
-                self.video.config(cursor="none")
+            self.update_osd()
         self.after(250, self.tick)
 
     # ------------------------------------------------------------ Updates
