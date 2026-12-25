@@ -9,7 +9,7 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from types import SimpleNamespace
 
-VERSION = 5
+VERSION = 6
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -311,6 +311,16 @@ def button(master, text, command, accent=False, **kw):
     return b
 
 
+def bare_button(master, text, command):
+    """Nur das Zeichen, ohne Feld dahinter (für die Leiste im Vollbild)."""
+    b = tk.Button(master, text=text, command=command, font=("Segoe UI Semibold", 13), fg="white", bg=CLEAR,
+                  activebackground=CLEAR, activeforeground=ICE, relief="flat", overrelief="flat", bd=0,
+                  highlightthickness=0, padx=14, pady=6, cursor="hand2", takefocus=0)
+    b.bind("<Enter>", lambda e: b.config(fg=ICE))
+    b.bind("<Leave>", lambda e: b.config(fg="white"))
+    return b
+
+
 class Slider(tk.Canvas):
     """Schlanker Regler mit rundem Knopf, Werte von 0 bis 1."""
     def __init__(self, master, command, value=0.0, width=160, live=False, bg=BG):
@@ -341,7 +351,7 @@ class Slider(tk.Canvas):
         self.delete("all")
         end = max(20, self.winfo_width() - 10)
         x = 10 + (end - 10) * self.value
-        self.create_line(10, 12, end, 12, width=8, fill="#24384f", capstyle="round")
+        self.create_line(10, 12, end, 12, width=8, fill="#8c8c8c" if self["bg"] == CLEAR else "#24384f", capstyle="round")
         if self.value > 0:
             self.create_line(10, 12, x, 12, width=8, fill=FOCUS, capstyle="round")
         self.create_oval(x - 8, 4, x + 8, 20, fill="white", outline="")
@@ -419,7 +429,7 @@ class App(tk.Tk):
         self.bind("<space>", self.space)
         self.bind("<Left>", lambda e: self.jump(-10) if self.full else None)
         self.bind("<Right>", lambda e: self.jump(30) if self.full else None)
-        for window in (self.osd, self.center.win):
+        for window in (self.osd, self.catcher, self.center.win):
             window.bind("<Escape>", lambda e: self.back())
             window.bind("<F11>", lambda e: self.fullscreen())
             window.bind("<space>", self.space)
@@ -775,6 +785,7 @@ class App(tk.Tk):
         self.bar = tk.Frame(right, bg=BG)
         self.controls_below = self.build_controls(self.bar, BG)
         self.build_osd()
+        self.build_catcher()
         self.stage = tk.Frame(right, bg=BG)
         self.stage.pack(side="top", fill="both", expand=True)
         self.video = tk.Frame(self.stage, bg="black")
@@ -793,12 +804,15 @@ class App(tk.Tk):
         self.footer.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=3)
 
     def build_controls(self, master, bg):
-        c = SimpleNamespace()
+        c = SimpleNamespace(buttons=[])
+        bare = bg == CLEAR
+        make = bare_button if bare else button
+        label_bg = CLEAR if bare else BG
         line = tk.Frame(master, bg=bg)
         line.pack(fill="x")
-        c.elapsed = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT, padx=6)
+        c.elapsed = tk.Label(line, text="0:00:00", bg=label_bg, fg="white", padx=6)
         c.elapsed.pack(side="left")
-        c.total = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT, padx=6)
+        c.total = tk.Label(line, text="0:00:00", bg=label_bg, fg="white", padx=6)
         c.total.pack(side="right")
         c.timeline = Slider(line, self.seek, bg=bg)
         c.timeline.pack(side="left", fill="x", expand=True, padx=6)
@@ -806,15 +820,15 @@ class App(tk.Tk):
         buttons.pack(fill="x", pady=(4, 0))
         for text, action in (("⏯", self.toggle_pause), ("⏹", self.stop_button),
                              ("-10 s", lambda: self.jump(-10)), ("+30 s", lambda: self.jump(30))):
-            b = button(buttons, text, action)
-            b.config(highlightbackground=bg)
+            b = make(buttons, text, action)
             b.pack(side="left", padx=2)
-        c.full_button = button(buttons, "⛶ Vollbild", self.fullscreen)
-        c.full_button.config(highlightbackground=bg)
+            c.buttons.append(b)
+        c.full_button = make(buttons, "⛶ Vollbild", self.fullscreen)
         c.full_button.pack(side="right")
+        c.buttons.append(c.full_button)
         sound = tk.Frame(master, bg=bg)
         sound.pack(fill="x", pady=(4, 0))
-        tk.Label(sound, text="🔊", bg=BG, fg=TEXT, padx=4).pack(side="left")
+        tk.Label(sound, text="🔊", bg=label_bg, fg="white", padx=4).pack(side="left")
         c.loudness = Slider(sound, self.set_volume, self.volume, 200, live=True, bg=bg)
         c.loudness.pack(side="left", padx=6)
         return c
@@ -835,14 +849,68 @@ class App(tk.Tk):
         self.shrink_icon = ImageTk.PhotoImage(self.draw_shrink_icon())
         self.full_controls.full_button.config(image=self.shrink_icon)
 
+    def build_catcher(self):
+        """Fast unsichtbare Fläche hinter der Leiste. Durchsichtige Stellen lassen Klicks durch;
+        hier werden sie aufgefangen, damit man nicht genau das Zeichen treffen muss."""
+        self.catcher = tk.Toplevel(self)
+        self.catcher.withdraw()
+        self.catcher.overrideredirect(True)
+        self.catcher.transient(self)
+        self.catcher.configure(bg="black")
+        try:
+            self.catcher.attributes("-alpha", 0.01)
+        except tk.TclError:
+            pass
+        self.pressed = None
+        self.catcher.bind("<ButtonPress-1>", self.catch_press)
+        self.catcher.bind("<B1-Motion>", self.catch_drag)
+        self.catcher.bind("<ButtonRelease-1>", self.catch_release)
+        self.catcher.bind("<Motion>", self.catch_hover)
+
+    def target(self, event):
+        c = self.full_controls
+        for widget in (*c.buttons, c.timeline, c.loudness):
+            x, y = event.x_root - widget.winfo_rootx(), event.y_root - widget.winfo_rooty()
+            if 0 <= x < widget.winfo_width() and 0 <= y < widget.winfo_height():
+                return widget
+        return None
+
+    def catch_press(self, event):
+        self.pressed = self.target(event)
+        self.catch_drag(event)
+
+    def catch_drag(self, event):
+        if isinstance(self.pressed, Slider):
+            self.pressed.drag(SimpleNamespace(x=event.x_root - self.pressed.winfo_rootx()))
+
+    def catch_release(self, event):
+        widget, self.pressed = self.pressed, None
+        if isinstance(widget, Slider):
+            widget.release(event)
+        elif widget is not None and widget is self.target(event):
+            widget.invoke()
+
+    def catch_hover(self, event):
+        over = self.target(event)
+        for b in self.full_controls.buttons:
+            b.config(fg=ICE if b is over else "white")
+        self.catcher.config(cursor="hand2" if over else "")
+
+    def hide_osd(self):
+        self.osd.withdraw()
+        self.catcher.withdraw()
+
     def show_osd(self):
         x, y = self.video.winfo_rootx(), self.video.winfo_rooty()
         w, h = self.video.winfo_width(), self.video.winfo_height()
         height = self.osd.winfo_reqheight()
-        self.osd.geometry(f"{w}x{height}+{x}+{y + h - height}")
+        place = f"{w}x{height}+{x}+{y + h - height}"
+        self.catcher.geometry(place)
+        self.osd.geometry(place)
         if self.osd.state() == "withdrawn":
-            self.osd.deiconify()
-        self.osd.lift()
+            for window in (self.catcher, self.osd):  # Fangfläche zuerst, Leiste darüber
+                window.deiconify()
+                window.lift()
 
     def controls(self):
         return self.controls_below, self.full_controls
@@ -1511,7 +1579,7 @@ class App(tk.Tk):
                 part.grid()
             if self.kind == "Favoriten":
                 self.cats.grid_remove()
-            self.osd.withdraw()
+            self.hide_osd()
             self.video.config(cursor="")
             self.panel()
         self.attributes("-fullscreen", self.full)
@@ -1541,7 +1609,7 @@ class App(tk.Tk):
         if wanted and active:
             self.show_osd()
         elif shown:
-            self.osd.withdraw()
+            self.hide_osd()
         self.video.config(cursor="" if wanted else "none")
 
     def tick(self):
