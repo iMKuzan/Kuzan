@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 
-VERSION = 2
+VERSION = 3
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -1269,7 +1269,7 @@ class App(tk.Tk):
 
         def done(info):
             if int(info.get("version", 0)) > VERSION and messagebox.askyesno(
-                    "Update verfügbar", f"{info.get('info', '')}\n\nJetzt installieren?"):
+                    "Update verfügbar", "Ein Update ist verfügbar. Jetzt installieren?"):
                 self.install_update()
 
         self.background(work, done, quiet=True)
