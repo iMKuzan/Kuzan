@@ -1,0 +1,45 @@
+name: Windows-Programm bauen
+on:
+  push:
+    paths: ['pc/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: VLC und Pakete installieren
+        run: |
+          choco install vlc -y --no-progress
+          python -m pip install pyinstaller python-vlc pillow
+      - name: Exe bauen
+        working-directory: pc
+        run: |
+          $vlc = "$env:ProgramFiles\VideoLAN\VLC"
+          if (-not (Test-Path "$vlc\libvlc.dll")) { throw "VLC fehlt" }
+          python -m PyInstaller --onefile --noconsole --clean --noconfirm --distpath . --name KuzansIPTV --icon icon.ico --hidden-import vlc --hidden-import PIL._tkinter_finder --add-binary "$vlc\libvlc.dll;." --add-binary "$vlc\libvlccore.dll;." --add-data "$vlc\plugins;plugins" --add-data "icon.ico;." --add-data "hintergrund.jpg;." start.py
+      - name: Startet die Exe?
+        working-directory: pc
+        run: |
+          Start-Process .\KuzansIPTV.exe
+          Start-Sleep 30
+          $titel = (Get-Process KuzansIPTV).MainWindowTitle | Where-Object { $_ }
+          Write-Host "Fenster: $titel"
+          if (-not ($titel -match 'KuzansIPTV|Xtream-Zugang')) { throw "Programm startet nicht richtig" }
+          Stop-Process -Name KuzansIPTV -Force
+      - name: Zum Herunterladen bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view windows *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create windows --title "KuzansIPTV für Windows" --notes "Nur KuzansIPTV.exe herunterladen und starten." }
+          gh release upload windows pc/KuzansIPTV.exe --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Hochladen fehlgeschlagen" }
