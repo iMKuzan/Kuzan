@@ -1,0 +1,1316 @@
+"""KuzansIPTV für Windows: Xtream-Codes-Player, nur deutsche Inhalte, mit eingebautem VLC."""
+import hashlib, io, json, math, os, re, subprocess, sys, textwrap, threading, time, webbrowser
+import queue
+import tkinter as tk
+from tkinter import ttk, messagebox
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlencode, quote
+from urllib.request import Request, urlopen
+
+VERSION = 2
+UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
+
+BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+if getattr(sys, "frozen", False) and (BASE / "libvlc.dll").exists():
+    os.environ["PYTHON_VLC_LIB_PATH"] = str(BASE / "libvlc.dll")
+    os.environ["PYTHON_VLC_MODULE_PATH"] = str(BASE)
+    os.environ["VLC_PLUGIN_PATH"] = str(BASE / "plugins")
+    os.add_dll_directory(str(BASE))
+try:
+    import vlc
+except (ImportError, OSError):
+    vlc = None
+from PIL import Image, ImageDraw, ImageTk
+
+CONFIG = Path.home() / ".iptv_player.json"
+CACHE = Path.home() / ".iptv_player_cache"
+UPDATE_FILE = Path.home() / ".kuzan_update" / "iptv_player.py"
+AGENT = "IPTVSmartersPro"
+
+# Nur Deutsch: der Kategoriename muss so beginnen (wie in der Fire-TV-App)
+GERMAN = re.compile(r"^(?!.*\(TR\))\W*(?:GERMANY|GERMAN|DEUTSCHLAND|DEUTSCH|DE)(?![A-Za-z])", re.I)
+PREFIX = re.compile(r"^\W*(?:DE|NL|EN)(?![A-Za-z])\s*[^\w\s]+\s*|\s*[\[(|](?:DE|NL|EN)[\])|]\s*$")
+
+BG, PANEL, ICE, ACCENT, FOCUS = "#0a1422", "#101f33", "#9fe3ff", "#2d6f9e", "#1ea4e4"
+TEXT, MUTED, HEART, GREEN = "#e6f4ff", "#7f93ab", "#ff3355", "#5dff9a"
+KEY = "#ff00fe"  # diese Farbe wird im Overlay durchsichtig
+FONT = ("Segoe UI", 10)
+LIMIT = 3000
+DAYS = "Montag Dienstag Mittwoch Donnerstag Freitag Samstag Sonntag".split()
+MONTHS = "Januar Februar März April Mai Juni Juli August September Oktober November Dezember".split()
+KINDS = {"Live-TV": "live", "Filme": "vod", "Serien": "series"}
+
+
+def clean(name):
+    return PREFIX.sub("", str(name)).strip() or str(name)
+
+
+def item(kind, id, name, ext="mp4", img="", plot="", **more):
+    return dict(kind=kind, id=str(id), name=clean(name), ext=ext or "mp4",
+                img=img or "", plot=plot or "", **more)
+
+
+def clock(ms):
+    h, rest = divmod(int(max(0, ms)) // 1000, 3600)
+    return f"{h}:{rest // 60:02}:{rest % 60:02}"
+
+
+def finished(pos, dur):
+    return dur > 0 and pos > dur * 0.92
+
+
+def online():
+    if os.name != "nt":
+        return True
+    import ctypes
+    return bool(ctypes.windll.wininet.InternetGetConnectedState(ctypes.byref(ctypes.c_ulong()), 0))
+
+
+def button(master, text, command, accent=False, **kw):
+    b = tk.Button(master, text=text, command=command, font=FONT, fg="white",
+                  bg=ACCENT if accent else PANEL, activebackground=FOCUS, activeforeground="white",
+                  relief="flat", bd=0, padx=14, pady=6, cursor="hand2", takefocus=1,
+                  highlightthickness=2, highlightbackground=BG, highlightcolor="white", **kw)
+    b.bind("<Enter>", lambda e: b.config(bg=FOCUS))
+    b.bind("<Leave>", lambda e: b.config(bg=ACCENT if getattr(b, "accent", accent) else PANEL))
+    b.bind("<Return>", lambda e: b.invoke())
+    return b
+
+
+class Slider(tk.Canvas):
+    """Schlanker Regler mit rundem Knopf, Werte von 0 bis 1."""
+    def __init__(self, master, command, value=0.0, width=160, live=False):
+        super().__init__(master, width=width, height=24, bg=BG, highlightthickness=0, cursor="hand2")
+        self.command, self.value, self.dragging, self.live = command, value, False, live
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Button-1>", self.drag)
+        self.bind("<B1-Motion>", self.drag)
+        self.bind("<ButtonRelease-1>", self.release)
+
+    def drag(self, event):
+        self.dragging = True
+        self.value = min(1, max(0, (event.x - 10) / max(1, self.winfo_width() - 20)))
+        self.draw()
+        if self.live:
+            self.command(self.value)
+
+    def release(self, event):
+        self.dragging = False
+        self.command(self.value)
+
+    def set(self, value):
+        if not self.dragging:
+            self.value = min(1, max(0, value))
+            self.draw()
+
+    def draw(self):
+        self.delete("all")
+        end = max(20, self.winfo_width() - 10)
+        x = 10 + (end - 10) * self.value
+        self.create_line(10, 12, end, 12, width=6, fill="#24384f", capstyle="round")
+        if self.value > 0:
+            self.create_line(10, 12, x, 12, width=6, fill=FOCUS, capstyle="round")
+        self.create_oval(x - 8, 4, x + 8, 20, fill="white", outline="")
+
+
+class Overlay:
+    """Durchsichtiges Fensterchen über dem Video (Pause, Ladekreis, Meldung)."""
+    def __init__(self, app, width, height, alpha):
+        self.win = tk.Toplevel(app)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.transient(app)
+        self.canvas = tk.Canvas(self.win, width=width, height=height, bg=KEY, highlightthickness=0)
+        self.canvas.pack()
+        for option, value in (("-transparentcolor", KEY), ("-alpha", alpha)):
+            try:
+                self.win.attributes(option, value)
+            except tk.TclError:
+                pass
+        self.width, self.height, self.shown = width, height, False
+
+    def show(self, x, y):
+        self.win.geometry(f"{self.width}x{self.height}+{x}+{y}")
+        if not self.shown:
+            self.win.deiconify()
+            self.shown = True
+        self.win.lift()
+
+    def hide(self):
+        if self.shown:
+            self.win.withdraw()
+            self.shown = False
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("KuzansIPTV")
+        self.geometry("1350x780")
+        self.minsize(1100, 650)
+        self.configure(bg=BG)
+        if os.name == "nt" and (BASE / "icon.ico").exists():
+            self.iconbitmap(default=str(BASE / "icon.ico"))
+        try:
+            self.cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.cfg = {}
+        for key, empty in (("favs", []), ("recent", []), ("seen", [])):
+            self.cfg.setdefault(key, empty)
+        CACHE.mkdir(exist_ok=True)
+        self.jobs, self.pool = queue.Queue(), ThreadPoolExecutor(8)
+        self.covers, self.wanted, self.account = {}, set(), {}
+        self.data, self.source, self.shown, self.names = {}, [], [], []
+        self.kind, self.screen, self.page, self.series_back = "Filme", "home", None, None
+        self.playing = None
+        self.full, self.paused, self.mouse, self.moved_at = False, False, None, 0
+        self.volume, self.angle, self.ticks = 0.8, 0, 0
+        self.player, self.vlc = None, None
+        try:
+            self.vlc = vlc and vlc.Instance(["--http-reconnect", "--quiet", "--no-video-title-show"])
+        except Exception:
+            self.vlc = None
+        try:
+            self.background_image = Image.open(BASE / "hintergrund.jpg").convert("RGB")
+        except OSError:
+            self.background_image = Image.new("RGB", (1280, 720), BG)
+        self.style()
+        self.build_home()
+        self.build_browse()
+        self.center = Overlay(self, 130, 130, 0.7)
+        self.center.canvas.bind("<Button-1>", lambda e: self.toggle_pause())
+        self.banner = Overlay(self, 380, 46, 0.9)
+        self.bind("<Escape>", lambda e: self.back())
+        self.bind("<F11>", lambda e: self.fullscreen())
+        self.bind("<space>", self.space)
+        self.bind("<Left>", lambda e: self.jump(-10) if self.full else None)
+        self.bind("<Right>", lambda e: self.jump(30) if self.full else None)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.show_home()
+        self.after(50, self.poll)
+        self.after(250, self.tick)
+        self.after(300, self.load_covers)
+        if self.cfg.get("server"):
+            self.refresh_account()
+        else:
+            self.after(400, self.login)
+        self.after(1500, self.check_update)
+
+    # ------------------------------------------------------------ Grundgerüst
+    def style(self):
+        st = ttk.Style()
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=TEXT, font=FONT, borderwidth=0, bordercolor=BG,
+                     lightcolor=BG, darkcolor=BG, troughcolor=PANEL, fieldbackground=PANEL,
+                     insertcolor=TEXT, arrowcolor=TEXT)
+        for name, height in (("Treeview", 96), ("Ep.Treeview", 90), ("Live.Treeview", 34)):
+            st.configure(name, background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                         rowheight=height, font=("Segoe UI", 11))
+            st.map(name, background=[("selected", "#1279b5")], foreground=[("selected", "white")])
+            st.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
+        st.configure("Vertical.TScrollbar", background="#2b4461", lightcolor="#2b4461", darkcolor="#2b4461", gripcount=0)
+        st.map("Vertical.TScrollbar", background=[("active", ACCENT)])
+        st.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+        st.configure("TEntry", padding=6)
+        st.configure("TCombobox", padding=6)
+        st.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
+        self.dark_titlebar(self)
+
+    def dark_titlebar(self, window):
+        if os.name != "nt":
+            return
+        import ctypes
+        window.update_idletasks()
+        handle = ctypes.windll.user32.GetParent(window.winfo_id())
+        on = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(on), 4)
+
+    def cover_background(self, canvas):
+        w, h = max(2, canvas.winfo_width()), max(2, canvas.winfo_height())
+        src = self.background_image
+        scale = max(w / src.width, h / src.height)
+        big = src.resize((int(src.width * scale) + 1, int(src.height * scale) + 1))
+        canvas.image = ImageTk.PhotoImage(big.crop((0, 0, w, h)))
+        canvas.delete("bg")
+        canvas.create_image(0, 0, image=canvas.image, anchor="nw", tags="bg")
+        canvas.tag_lower("bg")
+
+    # ------------------------------------------------------------ Startseite
+    def build_home(self):
+        self.home = tk.Canvas(self, bg=BG, highlightthickness=0)
+        self.home.bind("<Configure>", lambda e: self.draw_home())
+
+    def show_home(self):
+        self.leave_video()
+        self.close_page()
+        self.screen = "home"
+        self.browse.place_forget()
+        self.home.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def tile_image(self, kind, w, h, hover):
+        top, bottom = {"Live-TV": ((23, 107, 140), (13, 36, 64)), "Filme": ((36, 90, 143), (16, 28, 58)),
+                       "Serien": ((58, 79, 154), (20, 26, 60))}[kind]
+        if hover:
+            top, bottom = (43, 179, 240), (22, 143, 208)
+        line = Image.new("RGB", (1, 2))
+        line.putpixel((0, 0), top)
+        line.putpixel((0, 1), bottom)
+        size = (w * 2, h * 2)
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] - 1, size[1] - 1), 40, fill=235)
+        image = Image.new("RGBA", size, (0, 0, 0, 0))
+        image.paste(line.resize(size, Image.BILINEAR), (0, 0), mask)
+        d = ImageDraw.Draw(image)
+        d.rounded_rectangle((3, 3, size[0] - 4, size[1] - 4), 40,
+                            outline=(255, 255, 255) if hover else (90, 150, 180), width=8 if hover else 3)
+        x, y, u = w, int(h * (0.8 if kind == "Live-TV" else 0.68)), min(w, h) / 100
+        white, width = (245, 250, 255), max(4, int(3 * u))
+        if kind == "Live-TV":
+            d.rounded_rectangle((x - 30 * u, y - 16 * u, x + 30 * u, y + 26 * u), 8 * u, outline=white, width=width)
+            d.line([(x - 15 * u, y - 34 * u), (x, y - 17 * u), (x + 15 * u, y - 34 * u)], fill=white, width=width)
+        elif kind == "Filme":
+            d.ellipse((x - 27 * u, y - 27 * u, x + 27 * u, y + 27 * u), outline=white, width=width)
+        else:
+            d.rounded_rectangle((x - 28 * u, y - 18 * u, x + 28 * u, y + 22 * u), 6 * u, outline=white, width=width)
+            d.line([(x - 18 * u, y - 28 * u), (x + 18 * u, y - 28 * u)], fill=white, width=width)
+        d.polygon([(x - 7 * u, y - 7 * u), (x - 7 * u, y + 13 * u), (x + 11 * u, y + 3 * u)], fill=white)
+        return image.resize((w, h), Image.LANCZOS)
+
+    def draw_home(self):
+        c = self.home
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 300 or h < 300:
+            return
+        c.delete("all")
+        self.cover_background(c)
+        c.create_text(48, 50, text="KUZANS", anchor="w", fill="white", font=("Segoe UI Light", 26))
+        c.create_text(232, 50, text="IPTV", anchor="w", fill=ICE, font=("Segoe UI Semibold", 26))
+        c.create_text(w - 210, 50, tags="clock", anchor="e", fill=TEXT, font=("Segoe UI", 12))
+        c.create_rectangle(w - 180, 32, w - 48, 68, outline=ICE, fill=PANEL, tags="account")
+        c.create_text(w - 114, 50, text="👤  Konto", fill="white", font=("Segoe UI", 11), tags="account")
+        c.tag_bind("account", "<Button-1>", lambda e: self.account_window())
+        width, height = min(w - 96, 1150), min(h - 190, 540)
+        left, top, gap = (w - width) // 2, 90 + (h - 90 - height) // 2 - 10, 22
+        third = (width - 2 * gap) // 3
+        big, small = width - third - gap, (height - gap) // 2
+        places = {"Live-TV": (left, top, big, height), "Filme": (left + big + gap, top, third, small),
+                  "Serien": (left + big + gap, top + small + gap, third, height - small - gap)}
+        for kind, (x, y, tw, th) in places.items():
+            images = [ImageTk.PhotoImage(self.tile_image(kind, tw, th, hover)) for hover in (False, True)]
+            picture = c.create_image(x, y, image=images[0], anchor="nw", tags=kind)
+            c.create_text(x + tw // 2, y + int(th * (0.66 if kind == "Live-TV" else 0.76)), tags=kind,
+                          text=kind.upper().replace("-", " "), fill="white",
+                          font=("Segoe UI Light", 32 if kind == "Live-TV" else 20))
+            c.tag_bind(kind, "<Enter>", lambda e, i=picture, p=images: (
+                c.itemconfig(i, image=p[1]), c.config(cursor="hand2")))
+            c.tag_bind(kind, "<Leave>", lambda e, i=picture, p=images: (
+                c.itemconfig(i, image=p[0]), c.config(cursor="")))
+            c.tag_bind(kind, "<Button-1>", lambda e, k=kind: self.open(k))
+        self.draw_status()
+        self.draw_clock()
+
+    def draw_status(self):
+        c = self.home
+        w, h = c.winfo_width(), c.winfo_height()
+        c.delete("status")
+        c.create_text(48, h - 30, anchor="w", fill=MUTED, font=FONT, tags="status",
+                      text=f"Abo gültig bis: {self.expiry()}          Angemeldet als: {self.cfg.get('user') or '–'}")
+        c.create_text(w - 48, h - 30, anchor="e", fill=MUTED, font=FONT, tags="status", text=f"Version {VERSION}")
+
+    def draw_clock(self):
+        n = time.localtime()
+        self.home.itemconfig("clock", text=f"{n.tm_hour:02}:{n.tm_min:02}   ·   "
+                             f"{DAYS[n.tm_wday]}, {n.tm_mday}. {MONTHS[n.tm_mon - 1]} {n.tm_year}")
+
+    # ------------------------------------------------------------ Konto
+    def expiry(self):
+        if not self.account:
+            return "–"
+        try:
+            return time.strftime("%d.%m.%Y", time.localtime(int(self.account["exp_date"])))
+        except (KeyError, TypeError, ValueError):
+            return "unbegrenzt"
+
+    def refresh_account(self):
+        cfg = dict(self.cfg)
+
+        def done(result):
+            if cfg.get("user") == self.cfg.get("user"):
+                self.account = result.get("user_info") or {}
+                self.draw_status()
+
+        self.background(lambda: self.api(cfg, ""), done, quiet=True)
+
+    def dialog(self, title):
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=BG, padx=20, pady=16)
+        win.resizable(False, False)
+        win.transient(self)
+        self.dark_titlebar(win)
+        win.geometry(f"+{self.winfo_rootx() + self.winfo_width() // 2 - 220}"
+                     f"+{self.winfo_rooty() + self.winfo_height() // 2 - 130}")
+        win.wait_visibility()
+        win.grab_set()
+        return win
+
+    def account_window(self):
+        win = self.dialog("Kontoverwaltung")
+        status = self.account.get("status")
+        rows = [("Benutzer", self.cfg.get("user") or "–"), ("Status", "Aktiv" if status == "Active" else status or "–"),
+                ("Gültig bis", self.expiry()),
+                ("Verbindungen", f"{self.account.get('active_cons', '–')} von {self.account.get('max_connections', '–')}")]
+        for row, (label, value) in enumerate(rows):
+            tk.Label(win, text=label, bg=BG, fg=MUTED).grid(row=row, column=0, sticky="w", pady=3)
+            tk.Label(win, text=value, bg=BG, fg=TEXT).grid(row=row, column=1, sticky="w", padx=20)
+
+        def logout():
+            if not messagebox.askyesno("Abmelden", "Wirklich abmelden?", parent=win):
+                return
+            for key in ("server", "user", "pw"):
+                self.cfg[key] = ""
+            self.cfg.update(favs=[], recent=[], seen=[])
+            self.account = {}
+            self.save()
+            self.clear_cache()
+            self.draw_status()
+            win.destroy()
+            self.login()
+
+        buttons = tk.Frame(win, bg=BG)
+        buttons.grid(row=len(rows), column=0, columnspan=2, pady=(16, 0))
+        for text, action in (("Zugang ändern", lambda: (win.destroy(), self.login())),
+                             ("Listen neu laden", lambda: (win.destroy(), self.clear_cache(), self.refresh_account())),
+                             ("Abmelden", logout)):
+            button(buttons, text, action).pack(side="left", padx=3)
+
+    def login(self):
+        win = self.dialog("Xtream-Zugang")
+        fields = {}
+        for row, (key, label) in enumerate((("server", "Server (http://…:Port)"), ("user", "Benutzer"), ("pw", "Passwort"))):
+            tk.Label(win, text=label, bg=BG, fg=TEXT).grid(row=row, column=0, sticky="w", pady=4)
+            entry = ttk.Entry(win, width=40, show="*" if key == "pw" else "")
+            entry.insert(0, self.cfg.get(key, ""))
+            entry.grid(row=row, column=1, padx=8)
+            fields[key] = entry
+
+        def ok():
+            for key, entry in fields.items():
+                self.cfg[key] = entry.get().strip()
+            server = self.cfg["server"].rstrip("/")
+            if server and "://" not in server:
+                server = "http://" + server
+            self.cfg["server"] = server
+            self.save()
+            win.destroy()
+            self.clear_cache()
+            self.refresh_account()
+            if self.screen == "browse":
+                self.open(self.kind)
+
+        button(win, "Speichern", ok, accent=True).grid(row=3, column=1, pady=10, sticky="e")
+
+    # ------------------------------------------------------------ Daten
+    def api(self, cfg, action, **extra):
+        query = {"username": cfg["user"], "password": cfg["pw"], **extra}
+        if action:
+            query["action"] = action
+        request = Request(f"{cfg['server']}/player_api.php?{urlencode(query)}", headers={"User-Agent": AGENT})
+        with urlopen(request, timeout=90) as response:
+            return json.load(response)
+
+    def try_api(self, cfg, action, **extra):
+        try:
+            result = self.api(cfg, action, **extra)
+        except (OSError, ValueError):
+            return {}
+        return result if isinstance(result, dict) else {}
+
+    def background(self, work, done, quiet=False):
+        def run():
+            try:
+                result = work()
+                self.jobs.put(lambda: done(result))
+            except Exception as error:
+                text = str(error)
+                if not quiet:
+                    self.jobs.put(lambda: self.status.set(f"Fehler beim Laden: {text}"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def poll(self):
+        while not self.jobs.empty():
+            self.jobs.get()()
+        self.after(50, self.poll)
+
+    def clear_cache(self):
+        self.data = {}
+        for file in CACHE.glob("*.json"):
+            file.unlink(missing_ok=True)
+
+    def fetch_list(self, cfg, kind):
+        type = KINDS[kind]
+        file = CACHE / f"{type}-de.json"
+        try:
+            return json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        found = self.api(cfg, f"get_{type}_categories")
+        cats = [[str(c["category_id"]), clean(c["category_name"])] for c in found
+                if GERMAN.match(str(c.get("category_name") or ""))]
+        if not cats:
+            examples = " | ".join(str(c.get("category_name")) for c in found[:6])
+            raise ValueError(f"Keine deutsche Kategorie gefunden. Beim Anbieter heißen sie z. B.: {examples}")
+        ids = {c[0] for c in cats}
+        raw = self.api(cfg, "get_series" if type == "series" else f"get_{type}_streams")
+        rows = [[str(r.get("category_id")), str(r.get("series_id" if type == "series" else "stream_id")),
+                 str(r.get("name") or "?"), r.get("container_extension") or "mp4",
+                 "" if type == "live" else r.get("cover" if type == "series" else "stream_icon") or "",
+                 str(r.get("plot") or "")[:600]]
+                for r in raw if str(r.get("category_id")) in ids]
+        if rows:
+            file.write_text(json.dumps([cats, rows]), encoding="utf-8")
+        return [cats, rows]
+
+    # ------------------------------------------------------------ Bereichsansicht
+    def build_browse(self):
+        root = self.browse = tk.Frame(self, bg=BG)
+        root.columnconfigure(0, weight=2, minsize=210, uniform="c")
+        root.columnconfigure(1, weight=4, uniform="c")
+        root.columnconfigure(2, weight=5, uniform="c")
+        root.rowconfigure(1, weight=1)
+        self.top = tk.Frame(root, bg=BG)
+        self.top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
+        button(self.top, "⌂ Start", self.show_home).pack(side="left", padx=(0, 10))
+        self.tabs = {}
+        for name in (*KINDS, "Favoriten"):
+            self.tabs[name] = button(self.top, name, lambda n=name: self.open(n))
+            self.tabs[name].pack(side="left", padx=2)
+        button(self.top, "Zugang", self.login).pack(side="right", padx=2)
+        button(self.top, "Neu laden", lambda: (self.clear_cache(), self.open(self.kind))).pack(side="right", padx=2)
+        self.search = tk.StringVar()
+        self.search.trace_add("write", lambda *_: self.filter())
+        tk.Label(self.top, text="  Suche:", bg=BG, fg=MUTED).pack(side="left")
+        ttk.Entry(self.top, textvariable=self.search, width=28).pack(side="left", padx=4)
+
+        self.cats = tk.Listbox(root, bg=PANEL, fg=TEXT, font=FONT, bd=0, highlightthickness=1,
+                               highlightbackground=PANEL, highlightcolor=ICE, activestyle="none",
+                               selectbackground="#1279b5", selectforeground="white", exportselection=False)
+        self.cats.grid(row=1, column=0, sticky="nsew", padx=(8, 0))
+        self.cats.bind("<<ListboxSelect>>", lambda e: self.pick_category())
+
+        middle = self.middle = tk.Frame(root, bg=PANEL)
+        middle.grid(row=1, column=1, sticky="nsew", padx=6)
+        self.items = ttk.Treeview(middle, show="tree", selectmode="browse")
+        bar = ttk.Scrollbar(middle, command=self.items.yview)
+        self.hearts = tk.Canvas(middle, width=52, bg=PANEL, highlightthickness=0, cursor="hand2")
+
+        def scrolled(first, last):
+            bar.set(first, last)
+            self.after_idle(self.draw_hearts)
+
+        self.items.config(yscrollcommand=scrolled)
+        bar.pack(side="right", fill="y")
+        self.hearts.pack(side="right", fill="y")
+        self.items.pack(fill="both", expand=True)
+        self.hearts.bind("<Button-1>", self.heart_click)
+        self.hearts.bind("<MouseWheel>", lambda e: self.items.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.items.bind("<ButtonRelease-1>", self.click)
+        self.items.bind("<Return>", lambda e: self.ok())
+        self.items.bind("<<TreeviewSelect>>", lambda e: self.describe())
+        self.items.bind("<Button-3>", self.right_click)
+
+        right = self.right = tk.Frame(root, bg=BG)
+        right.grid(row=1, column=2, sticky="nsew", padx=(0, 8))
+        self.bar = tk.Frame(right, bg=BG)
+        self.build_controls()
+        self.stage = tk.Frame(right, bg=BG)
+        self.stage.pack(side="top", fill="both", expand=True)
+        self.video = tk.Frame(self.stage, bg="black")
+        self.video.bind("<Double-Button-1>", lambda e: self.fullscreen())
+        self.video.bind("<Button-1>", lambda e: self.video.focus_set())
+        self.preview = tk.Frame(self.stage, bg=PANEL)
+        self.poster = tk.Label(self.preview, bg=PANEL)
+        self.poster.pack(pady=(12, 6))
+        self.info = tk.Text(self.preview, wrap="word", font=("Segoe UI", 11), bg=PANEL, fg=TEXT, bd=0,
+                            highlightthickness=0, padx=14, pady=8, state="disabled", height=6)
+        self.info.pack(fill="both", expand=True)
+        self.preview.pack(fill="both", expand=True)
+
+        self.status = tk.StringVar()
+        self.footer = tk.Label(root, textvariable=self.status, bg=BG, fg=MUTED, anchor="w")
+        self.footer.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=3)
+
+    def build_controls(self):
+        line = tk.Frame(self.bar, bg=BG)
+        line.pack(fill="x")
+        self.elapsed = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT)
+        self.elapsed.pack(side="left")
+        self.total = tk.Label(line, text="0:00:00", bg=BG, fg=TEXT)
+        self.total.pack(side="right")
+        self.timeline = Slider(line, self.seek)
+        self.timeline.pack(side="left", fill="x", expand=True, padx=6)
+        buttons = tk.Frame(self.bar, bg=BG)
+        buttons.pack(fill="x", pady=(4, 0))
+        for text, action in (("⏯", self.toggle_pause), ("⏹", self.stop_button),
+                             ("-10 s", lambda: self.jump(-10)), ("+30 s", lambda: self.jump(30))):
+            button(buttons, text, action).pack(side="left", padx=2)
+        self.full_button = button(buttons, "⛶ Vollbild", self.fullscreen)
+        self.full_button.pack(side="right")
+        self.shrink_icon = ImageTk.PhotoImage(self.draw_shrink_icon())
+        sound = tk.Frame(self.bar, bg=BG)
+        sound.pack(fill="x", pady=(4, 0))
+        tk.Label(sound, text="🔊", bg=BG, fg=TEXT).pack(side="left")
+        self.loudness = Slider(sound, self.set_volume, 0.8, 200, live=True)
+        self.loudness.pack(side="left", padx=6)
+
+    @staticmethod
+    def draw_shrink_icon():
+        """Vier Winkel zur Mitte: das Zeichen für „Vollbild beenden“."""
+        image = Image.new("RGBA", (96, 96), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        for x in (0, 1):
+            for y in (0, 1):
+                flip = lambda a, b: (95 - a if x else a, 95 - b if y else b)
+                for box in (((28, 6), (39, 39)), ((6, 28), (39, 39))):
+                    (ax, ay), (bx, by) = flip(*box[0]), flip(*box[1])
+                    draw.rectangle((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)), fill="white")
+        return image.resize((24, 24), Image.LANCZOS)
+
+    def open(self, kind):
+        self.leave_video()
+        self.close_page()
+        self.kind, self.screen, self.series_back = kind, "browse", None
+        self.home.place_forget()
+        self.browse.place(x=0, y=0, relwidth=1, relheight=1)
+        for name, tab in self.tabs.items():
+            tab.accent = name == kind
+            tab.config(bg=ACCENT if name == kind else PANEL)
+        self.search.set("")
+        self.cats.delete(0, "end")
+        self.source, self.names = [], []
+        self.filter()
+        self.describe()
+        self.panel()
+        if kind == "Favoriten":
+            self.cats.grid_remove()
+            return self.show([item(**f) for f in self.cfg["favs"]])
+        self.cats.grid()
+        if kind in self.data:
+            return self.fill()
+        self.status.set(f"Lade {kind} …")
+        cfg, data = dict(self.cfg), self.data
+
+        def done(result):
+            data[kind] = result
+            if data is self.data and self.screen == "browse" and self.kind == kind:
+                self.fill()
+
+        self.background(lambda: self.fetch_list(cfg, kind), done)
+
+    def fill(self):
+        cats, rows = self.data[self.kind]
+        live = self.kind == "Live-TV"
+        self.names = ([] if live else ["recent"]) + [None] + [c[0] for c in cats]
+        labels = ([] if live else ["▶ Zuletzt angesehen"]) + ["Alle (DE)"] + [c[1] for c in cats]
+        self.cats.delete(0, "end")
+        self.cats.insert("end", *labels)
+        start = 0
+        if not live and not self.recent_items(self.kind):
+            start = 1
+        self.cats.selection_set(start)
+        self.pick_category()
+
+    def entries(self, category=None):
+        rows = self.data[self.kind][1]
+        return [item(self.kind, r[1], r[2], r[3], r[4], r[5]) for r in rows if category in (None, r[0])]
+
+    def pick_category(self):
+        selected = self.cats.curselection()
+        if not selected or self.kind not in self.data:
+            return
+        self.series_back = None
+        choice = self.names[selected[0]]
+        self.show(self.recent_items(self.kind) if choice == "recent" else self.entries(choice))
+
+    def show(self, items):
+        self.source = items
+        self.filter()
+
+    def filter(self):
+        term = self.search.get().lower()
+        source = self.source
+        if term and self.kind in self.data:
+            source = self.entries()  # Suche läuft über alle Kategorien
+        hits = [e for e in source if term in e["name"].lower()]
+        self.shown = hits[:LIMIT]
+        self.items.delete(*self.items.get_children())
+        pictures = any(e["img"] for e in self.shown)
+        self.items.config(style="Treeview" if pictures else "Live.Treeview")
+        if not hasattr(self, "blank"):
+            self.blank = tk.PhotoImage(width=60, height=90)
+        for index, e in enumerate(self.shown):
+            self.items.insert("", "end", iid=str(index), text="  " + e["name"],
+                              image=self.blank if e["img"] else "")
+        self.status.set(f"{len(hits)} Einträge   ·   Klick: öffnen   ·   ♡ oder Rechtsklick: Favorit")
+        self.after_idle(self.draw_hearts)
+
+    def current(self):
+        selected = self.items.selection()
+        return self.shown[int(selected[0])] if selected else None
+
+    # ------------------------------------------------------------ Favoriten, Gesehen, Zuletzt
+    def save(self):
+        CONFIG.write_text(json.dumps(self.cfg, ensure_ascii=False), encoding="utf-8")
+
+    def is_fav(self, e):
+        return any((f["kind"], str(f["id"])) == (e["kind"], e["id"]) for f in self.cfg["favs"])
+
+    def toggle_fav(self, e):
+        rest = [f for f in self.cfg["favs"] if (f["kind"], str(f["id"])) != (e["kind"], e["id"])]
+        if len(rest) == len(self.cfg["favs"]):
+            rest.append({**{k: e[k] for k in ("kind", "id", "ext", "img", "plot")}, "name": e.get("raw") or e["name"]})
+        self.cfg["favs"] = rest
+        self.save()
+        self.draw_hearts()
+
+    def draw_hearts(self):
+        self.hearts.delete("all")
+        rows = {self.items.identify_row(y) for y in range(2, self.items.winfo_height(), 10)}
+        for row in rows - {""}:
+            box = self.items.bbox(row)
+            if box and int(row) < len(self.shown):
+                fav = self.is_fav(self.shown[int(row)])
+                self.hearts.create_text(26, box[1] + box[3] // 2, text="♥" if fav else "♡",
+                                        fill=HEART if fav else MUTED,
+                                        font=("Segoe UI Symbol", 18 if box[3] < 50 else 28))
+
+    def heart_click(self, event):
+        row = self.items.identify_row(event.y)
+        if row:
+            self.toggle_fav(self.shown[int(row)])
+
+    def right_click(self, event):
+        self.heart_click(event)
+
+    @staticmethod
+    def recent_key(e):
+        if e["kind"] == "Episode":
+            return "S" + e["show_id"] if e.get("show_id") else "E" + e["id"]
+        return "F" + e["id"]
+
+    def recent_entry(self, e):
+        return next((r for r in self.cfg["recent"]
+                     if r["key"] == self.recent_key(e) and r["id"] == e["id"]), None)
+
+    def remember(self, e, pos, dur):
+        if not e or e["kind"] == "Live-TV":
+            return
+        old = self.recent_entry(e)
+        entry = dict(e, key=self.recent_key(e), pos=int(pos), dur=int(dur or (old or {}).get("dur", 0)))
+        entry["name"] = e.get("raw") or e["name"]
+        rest = [r for r in self.cfg["recent"] if r["key"] != entry["key"]]
+        self.cfg["recent"] = [entry, *rest][:40]
+        self.save()
+
+    def resume_at(self, e):
+        r = self.recent_entry(e)
+        if r and r["pos"] > 30000 and not finished(r["pos"], r["dur"]):
+            return r["pos"]
+        return 0
+
+    def recent_items(self, section):
+        out = []
+        for r in self.cfg["recent"]:
+            episode = r["kind"] == "Episode"
+            if episode != (section == "Serien"):
+                continue
+            done = finished(r["pos"], r["dur"])
+            if done and not episode:
+                continue
+            state = "   ·   ✓ fertig" if done else f"   ·   bei {max(1, r['pos'] // 60000)} Min" if r["pos"] > 30000 else ""
+            show = r.get("show_name") or ""
+            title = (f"{show}   ·   S{r.get('season', '')} " if show else "") + r["name"] + state
+            e = {k: v for k, v in r.items() if k not in ("key", "pos", "dur")}
+            e.update(name=title, raw=r["name"], img=r["img"] or r.get("show_img", ""), resume=True)
+            out.append(e)
+        return out
+
+    def mark_seen(self, id):
+        if id not in self.cfg["seen"]:
+            self.cfg["seen"].append(id)
+            self.save()
+
+    # ------------------------------------------------------------ OK / Klick
+    def click(self, event):
+        if self.items.identify_row(event.y):
+            self.ok()
+
+    def ok(self):
+        e = self.current()
+        if not e:
+            return
+        same = self.playing and (self.playing["kind"], self.playing["id"]) == (e["kind"], e["id"])
+        if same:
+            self.fullscreen()
+        elif e.get("resume"):
+            r = self.recent_entry(e)
+            if e.get("show_id") and r and finished(r["pos"], r["dur"]):
+                self.series_page(item("Serien", e["show_id"], e["show_name"], img=e.get("show_img", "")))
+            else:
+                self.play(e)
+                self.fullscreen()
+        elif e["kind"] == "Serien":
+            self.series_page(e)
+        elif e["kind"] == "Filme":
+            self.film_page(e)
+        else:
+            self.play(e)
+            if e["kind"] == "Episode":
+                self.fullscreen()
+
+    # ------------------------------------------------------------ Vorschau rechts
+    def panel(self):
+        video = self.playing is not None or self.kind == "Live-TV"
+        if video:
+            self.preview.pack_forget()
+            self.video.pack(fill="both", expand=True)
+        else:
+            self.video.pack_forget()
+            self.preview.pack(fill="both", expand=True)
+        if self.playing:
+            self.bar.pack(side="bottom", fill="x", before=self.stage, pady=4)
+        else:
+            self.bar.pack_forget()
+
+    def set_info(self, title, text=""):
+        self.info.config(state="normal")
+        self.info.delete("1.0", "end")
+        self.info.insert("end", f"{title}\n\n{text}" if title else "")
+        self.info.config(state="disabled")
+
+    def describe(self):
+        e = self.current()
+        if not e:
+            self.poster.config(image="")
+            return self.set_info("")
+        self.set_info(e["name"], e["plot"])
+        self.big_cover(e["img"], self.poster, (260, 370))
+
+    def big_cover(self, url, label, size):
+        label.url = url
+        label.config(image="")
+        if not url:
+            return
+
+        def work():
+            image = self.download_image(url)
+            image.thumbnail(size)
+            return image
+
+        def done(image):
+            if label.winfo_exists() and label.url == url:
+                label.picture = ImageTk.PhotoImage(image)
+                label.config(image=label.picture)
+
+        self.background(work, done, quiet=True)
+
+    def download_image(self, url):
+        file = CACHE / (hashlib.md5(url.encode()).hexdigest() + ".jpg")
+        if not file.exists():
+            with urlopen(Request(url, headers={"User-Agent": AGENT}), timeout=10) as response:
+                image = Image.open(io.BytesIO(response.read())).convert("RGB")
+            image.thumbnail((440, 620))
+            image.save(file)
+        image = Image.open(file)
+        image.load()
+        return image
+
+    def load_covers(self):
+        """Lädt nur die Cover der sichtbaren Zeilen."""
+        lists = []
+        if self.screen == "browse":
+            lists.append((self.items, self.shown, (60, 90)))
+        if self.page is not None and getattr(self.page, "episodes", None) is not None:
+            lists.append((self.page.tree, self.page.episodes, (128, 72)))
+        for tree, entries, size in lists:
+            rows = {tree.identify_row(y) for y in range(5, tree.winfo_height(), 20)}
+            for row in rows - {""}:
+                if int(row) >= len(entries):
+                    continue
+                url = entries[int(row)]["img"] or entries[int(row)].get("show_img", "")
+                key = (url, size)
+                if not url:
+                    continue
+                if key in self.covers:
+                    tree.item(row, image=self.covers[key])
+                elif key not in self.wanted:
+                    self.wanted.add(key)
+                    self.pool.submit(self.fetch_cover, key)
+        self.after(300, self.load_covers)
+
+    def fetch_cover(self, key):
+        try:
+            image = self.download_image(key[0])
+            image.thumbnail(key[1])
+        except Exception:
+            return
+        self.jobs.put(lambda: self.covers.__setitem__(key, ImageTk.PhotoImage(image)))
+
+    # ------------------------------------------------------------ Film- und Serienfenster
+    def new_page(self):
+        self.leave_video()
+        self.close_page()
+        page = self.page = tk.Canvas(self, bg=BG, highlightthickness=0)
+        page.episodes = None
+        page.place(x=0, y=0, relwidth=1, relheight=1)
+        page.bind("<Configure>", lambda e: self.cover_background(page))
+        return page
+
+    def close_page(self):
+        if self.page is not None:
+            self.page.destroy()
+            self.page = None
+
+    def trailer(self, source, title):
+        match = re.search(r"(?:v=|youtu\.be/|embed/|^)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])", (source or "").strip())
+        if match:
+            webbrowser.open("https://www.youtube.com/watch?v=" + match[1])
+        else:
+            webbrowser.open("https://www.youtube.com/results?search_query=" + quote(title + " Trailer deutsch"))
+
+    def start_from_page(self, e, from_start=False):
+        if from_start:
+            self.remember(e, 0, 0)
+        page = self.page
+        page.place_forget()
+        self.play(e)
+        self.fullscreen()
+
+    def film_page(self, film):
+        page = self.new_page()
+        cover = tk.Label(page, bg=PANEL)
+        cover.place(x=60, y=60, width=300, height=440)
+        self.big_cover(film["img"], cover, (300, 440))
+        box = tk.Frame(page, bg=BG)
+        box.place(x=400, y=60, relwidth=1, width=-460, relheight=1, height=-100)
+        button(box, "‹ Zurück", self.back).pack(anchor="w")
+        tk.Label(box, text=film["name"], bg=BG, fg="white", font=("Segoe UI Light", 28), anchor="w",
+                 justify="left", wraplength=800).pack(fill="x", pady=(10, 0))
+        facts = tk.Label(box, bg=BG, fg=ICE, anchor="w", font=FONT)
+        facts.pack(fill="x")
+        buttons = tk.Frame(box, bg=BG)
+        buttons.pack(side="bottom", fill="x", pady=10)
+        about = tk.Text(box, wrap="word", bg=BG, fg=TEXT, bd=0, highlightthickness=0, font=("Segoe UI", 12), height=8)
+        about.pack(fill="both", expand=True, pady=10)
+        about.insert("end", film["plot"] or "Lade Beschreibung …")
+        about.config(state="disabled")
+        resume = self.resume_at(film)
+        play = button(buttons, f"▶  Weiter ab {resume // 60000} Min" if resume else "▶  Abspielen",
+                      lambda: self.start_from_page(film), accent=True)
+        play.pack(side="left", padx=(0, 10))
+        if resume:
+            button(buttons, "↺  Von vorne", lambda: self.start_from_page(film, True)).pack(side="left", padx=(0, 10))
+        source = {"id": ""}
+        button(buttons, "🎞  Trailer ansehen", lambda: self.trailer(source["id"], film["name"])).pack(side="left")
+        play.focus_set()
+        cfg = dict(self.cfg)
+
+        def done(result):
+            if self.page is not page:
+                return
+            info = result.get("info") or {}
+            if not isinstance(info, dict):
+                info = {}
+            source["id"] = info.get("youtube_trailer") or ""
+            film["plot"] = info.get("plot") or info.get("description") or film["plot"]
+            facts.config(text="   ·   ".join(str(info[k]) for k in ("genre", "releasedate", "duration") if info.get(k)))
+            about.config(state="normal")
+            about.delete("1.0", "end")
+            about.insert("end", film["plot"] or "Keine Beschreibung vorhanden.")
+            about.config(state="disabled")
+
+        self.background(lambda: self.try_api(cfg, "get_vod_info", vod_id=film["id"]), done)
+
+    def series_page(self, show):
+        page = self.new_page()
+        head = tk.Frame(page, bg=BG)
+        head.place(x=40, y=20, relwidth=1, width=-80, height=210)
+        cover = tk.Label(head, bg=PANEL)
+        cover.pack(side="left", anchor="n")
+        self.big_cover(show["img"], cover, (140, 200))
+        words = tk.Frame(head, bg=BG)
+        words.pack(side="left", fill="both", expand=True, padx=20)
+        button(words, "‹ Zurück", self.back).pack(anchor="w")
+        tk.Label(words, text=show["name"], bg=BG, fg="white", font=("Segoe UI Light", 22), anchor="w").pack(fill="x")
+        about = tk.Label(words, text=textwrap.shorten(show["plot"], 320), bg=BG, fg="#c8e8fa", anchor="w",
+                         justify="left", wraplength=850)
+        about.pack(fill="x")
+        row = tk.Frame(words, bg=BG)
+        row.pack(side="bottom", anchor="w")
+        season = ttk.Combobox(row, state="readonly", width=16)
+        season.pack(side="left", padx=(0, 12))
+        source = {"id": ""}
+        button(row, "🎞  Trailer ansehen", lambda: self.trailer(source["id"], show["name"])).pack(side="left")
+        holder = tk.Frame(page, bg=PANEL)
+        holder.place(x=40, y=245, relwidth=1, width=-80, relheight=1, height=-285)
+        tree = page.tree = ttk.Treeview(holder, show="tree", selectmode="browse", style="Ep.Treeview")
+        scroll = ttk.Scrollbar(holder, command=tree.yview)
+        tree.config(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
+        note = page.create_text(40, 0, anchor="sw", fill=MUTED, text="Lade Folgen …")
+        page.bind("<Configure>", lambda e: (self.cover_background(page), page.coords(note, 40, e.height - 10),
+                                            page.tag_raise(note)))
+        seasons = {}
+
+        def fill(event=None):
+            page.episodes = seasons[season.get()]
+            tree.delete(*tree.get_children())
+            if not hasattr(self, "wide_blank"):
+                self.wide_blank = tk.PhotoImage(width=128, height=72)
+            for index, ep in enumerate(page.episodes):
+                lines = textwrap.wrap(ep["plot"] or "Keine Beschreibung vorhanden.", 110)
+                if len(lines) > 2:
+                    lines = [lines[0], lines[1] + " …"]
+                seen = "     ✓ Gesehen" if ep["id"] in self.cfg["seen"] else ""
+                tree.insert("", "end", iid=str(index), image=self.wide_blank,
+                            text="   " + ep["name"] + seen + "".join("\n   " + l for l in lines))
+
+        def play(event=None):
+            selected = tree.selection()
+            if selected:
+                self.start_from_page(page.episodes[int(selected[0])])
+
+        page.refill = lambda: fill() if seasons else None
+        season.bind("<<ComboboxSelected>>", fill)
+        tree.bind("<ButtonRelease-1>", lambda e: play() if tree.identify_row(e.y) else None)
+        tree.bind("<Return>", play)
+        cfg = dict(self.cfg)
+
+        def done(result):
+            if self.page is not page:
+                return
+            info = result.get("info") if isinstance(result.get("info"), dict) else {}
+            source["id"] = info.get("youtube_trailer") or ""
+            if not show["plot"]:
+                about.config(text=textwrap.shorten(str(info.get("plot") or ""), 320))
+            raw = result.get("episodes") or {}
+            groups = raw.values() if isinstance(raw, dict) else raw
+            found = {}
+            for group in groups:
+                for ep in group:
+                    extra = ep.get("info") if isinstance(ep.get("info"), dict) else {}
+                    number = int(ep.get("season") or 1)
+                    found.setdefault(number, []).append(item(
+                        "Episode", ep["id"], f"Folge {ep.get('episode_num')}  ·  {clean(ep.get('title') or '')}",
+                        ep.get("container_extension"), extra.get("movie_image"), extra.get("plot"),
+                        show_id=show["id"], show_name=show["name"], show_img=show["img"], season=number))
+            if not found:
+                return page.itemconfig(note, text="Keine Folgen gefunden oder keine Verbindung.   Esc: zurück")
+            for number in sorted(found):
+                seasons[f"Staffel {number}"] = found[number]
+            season.config(values=list(seasons))
+            season.current(0)
+            page.itemconfig(note, text="Klick auf eine Folge: ansehen   ·   Esc: zurück")
+            fill()
+
+        self.background(lambda: self.try_api(cfg, "get_series_info", series_id=show["id"]), done)
+
+    # ------------------------------------------------------------ Wiedergabe
+    def stream_url(self, e, ext):
+        folder = {"Live-TV": "live", "Filme": "movie", "Episode": "series"}[e["kind"]]
+        return (f"{self.cfg['server']}/{folder}/{quote(self.cfg['user'], safe='')}/"
+                f"{quote(self.cfg['pw'], safe='')}/{e['id']}.{ext}")
+
+    def play(self, e):
+        if not self.vlc:
+            return messagebox.showerror("VLC fehlt", "Der VLC-Player konnte nicht geladen werden.")
+        self.stop()
+        live = e["kind"] == "Live-TV"
+        self.playing = e
+        self.url = self.stream_url(e, "ts" if live else e["ext"])
+        self.fallback = self.stream_url(e, "m3u8") if live else None
+        self.good = 0 if live else self.resume_at(e)
+        self.duration, self.retries, self.ever = 0, 0, False
+        self.remember(e, self.good, 0)
+        self.panel()
+        self.connect()
+
+    def connect(self):
+        """Neuen Player starten; bei Filmen ab der zuletzt gesehenen Stelle."""
+        self.release_player()
+        self.paused, self.moved, self.broken, self.last_time = False, False, 0, 0
+        self.last_move = self.connected = time.monotonic()
+        self.player = self.vlc.media_player_new()
+        options = [":network-caching=6000", f":http-user-agent={AGENT}", ":audio-language=deu,ger,de"]
+        if self.good and self.playing["kind"] != "Live-TV":
+            options.append(f":start-time={self.good / 1000:.0f}")
+        self.player.set_media(self.vlc.media_new(self.url, *options))
+        self.update_idletasks()
+        handle = self.video.winfo_id()
+        if os.name == "nt":
+            self.player.set_hwnd(handle)
+        else:
+            self.player.set_xwindow(handle)
+        self.player.video_set_mouse_input(False)
+        self.player.video_set_key_input(False)
+        self.player.play()
+        self.player.audio_set_volume(int(self.volume * 100))
+
+    def release_player(self):
+        old, self.player = self.player, None
+        if old:
+            # im Hintergrund beenden: bei toter Verbindung kann das hängen
+            threading.Thread(target=lambda: (old.stop(), old.release()), daemon=True).start()
+
+    def stop(self):
+        if self.playing:
+            self.remember(self.playing, self.good, self.duration)
+        self.playing = None
+        self.paused = False
+        self.release_player()
+        self.center.hide()
+        self.banner.hide()
+
+    def leave_video(self):
+        if self.full:
+            self.fullscreen()
+        self.stop()
+
+    def stop_button(self):
+        self.end_playback()
+
+    def end_playback(self):
+        """Wiedergabe beenden und dorthin zurück, wo man herkam."""
+        if self.full:
+            self.fullscreen()
+        self.stop()
+        if self.screen == "browse":
+            self.panel()
+        if self.page is not None:
+            self.page.place(x=0, y=0, relwidth=1, relheight=1)
+            if getattr(self.page, "refill", None):
+                self.page.refill()
+
+    def toggle_pause(self):
+        if not self.playing or not self.player:
+            return
+        self.paused = not self.paused
+        self.player.set_pause(1 if self.paused else 0)
+        self.last_move = time.monotonic()
+
+    def space(self, event):
+        if self.playing and not isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Button)):
+            self.toggle_pause()
+
+    def seek(self, value):
+        if self.playing and self.duration > 0:
+            self.seek_to(value * self.duration)
+
+    def jump(self, seconds):
+        if self.playing and self.duration > 0:
+            self.seek_to(self.player.get_time() + seconds * 1000)
+
+    def seek_to(self, ms):
+        self.good = int(max(0, min(self.duration - 1000, ms)))
+        self.player.set_time(self.good)
+        self.last_move = time.monotonic()
+
+    def set_volume(self, value):
+        self.volume = value
+        if self.player:
+            self.player.audio_set_volume(int(value * 100))
+
+    def watch(self):
+        """Zeit anzeigen, Stillstand erkennen und neu verbinden."""
+        if not self.playing or not self.player:
+            self.center.hide()
+            self.banner.hide()
+            return
+        now = time.monotonic()
+        state = self.player.get_state()
+        pos, length = self.player.get_time(), self.player.get_length()
+        live = self.playing["kind"] == "Live-TV"
+        if length > 0 and not live:
+            self.duration = length
+        if not self.paused and pos > 0 and pos != self.last_time:
+            if 0 < self.last_time < pos:
+                self.moved = self.ever = True
+                self.good, self.last_move, self.retries = pos, now, 0
+            self.last_time = pos
+        if self.paused:
+            self.last_move = now
+        net = online()
+        if state == vlc.State.Playing and self.player.audio_get_volume() not in (-1, int(self.volume * 100)):
+            self.player.audio_set_volume(int(self.volume * 100))
+        if state == vlc.State.Ended and not self.broken:
+            if not live and self.duration and self.good > self.duration - 60000:
+                self.good = self.duration
+                self.mark_seen(self.playing["id"])
+                return self.end_playback()
+            self.broken = now
+        if state == vlc.State.Error and not self.broken:
+            if self.fallback and not self.ever:
+                self.url, self.fallback = self.fallback, None
+                return self.connect()
+            if not self.ever and self.retries >= 3 and net:
+                self.end_playback()
+                return messagebox.showerror("KuzansIPTV", "Dieses Video lässt sich nicht abspielen.")
+            self.broken = now
+        if not live and finished(self.good, self.duration):
+            self.mark_seen(self.playing["id"])
+        stalled = not self.paused and (bool(self.broken) or (self.moved and now - self.last_move > 1.5)
+                                       or (not self.moved and (state != vlc.State.Playing or now - self.connected < 6)))
+        dead = not self.paused and (now - self.broken > 3 if self.broken else
+                                    stalled and now - self.last_move > (12 if self.moved else 25))
+        self.draw_signs(stalled, "Keine Verbindung" if not net else
+                        "Verbindung instabil, ich verbinde neu …" if stalled and self.retries else "")
+        if dead and net:
+            self.retries += 1
+            self.connect()
+            return
+        self.elapsed.config(text=clock(pos if pos > 0 else self.good))
+        self.total.config(text=clock(self.duration) if self.duration else "Live")
+        self.timeline.set((pos if pos > 0 else self.good) / self.duration if self.duration else 0)
+
+    def draw_signs(self, stalled, message):
+        visible = self.video.winfo_ismapped() and self.state() != "iconic" and bool(str(self.tk.call("focus", "-displayof", ".")))
+        if self.page is not None and self.page.winfo_ismapped():
+            visible = False
+        x, y = self.video.winfo_rootx(), self.video.winfo_rooty()
+        w, h = self.video.winfo_width(), self.video.winfo_height()
+        c = self.center.canvas
+        if visible and (self.paused or stalled):
+            c.delete("all")
+            if self.paused:
+                c.create_oval(5, 5, 125, 125, fill="#000000", outline="")
+                c.create_rectangle(44, 38, 58, 92, fill="white", outline="")
+                c.create_rectangle(72, 38, 86, 92, fill="white", outline="")
+            else:
+                self.angle = (self.angle - 40) % 360
+                c.create_oval(25, 25, 105, 105, outline="#24384f", width=9)
+                c.create_arc(25, 25, 105, 105, start=self.angle, extent=100, style="arc", outline=ICE, width=9)
+            self.center.show(x + w // 2 - 65, y + h // 2 - 65)
+        else:
+            self.center.hide()
+        if visible and message:
+            c = self.banner.canvas
+            c.delete("all")
+            c.create_rectangle(1, 1, 378, 44, fill=PANEL, outline=ICE)
+            c.create_text(190, 23, text=message, fill="white", font=("Segoe UI", 11))
+            self.banner.show(x + w // 2 - 190, y + h - 70)
+        else:
+            self.banner.hide()
+
+    # ------------------------------------------------------------ Vollbild und Takt
+    def fullscreen(self):
+        if not self.full and (self.screen != "browse" and self.page is None):
+            return
+        if not self.full and not (self.playing or self.kind == "Live-TV"):
+            return
+        self.full = not self.full
+        parts = (self.top, self.cats, self.middle, self.footer)
+        if self.full:
+            for part in parts:
+                part.grid_remove()
+            self.right.grid(row=0, column=0, rowspan=3, columnspan=3, sticky="nsew", padx=0)
+            self.mouse = None
+        else:
+            self.right.grid(row=1, column=2, rowspan=1, columnspan=1, sticky="nsew", padx=(0, 8))
+            for part in parts:
+                part.grid()
+            if self.kind == "Favoriten":
+                self.cats.grid_remove()
+            self.video.config(cursor="")
+            self.panel()
+        self.full_button.config(image=self.shrink_icon if self.full else "")
+        self.attributes("-fullscreen", self.full)
+        self.video.focus_set()
+
+    def back(self):
+        if self.full:
+            self.fullscreen()
+            if self.page is not None:
+                self.end_playback()
+        elif self.page is not None:
+            self.leave_video()
+            self.close_page()
+        elif self.screen == "browse":
+            self.show_home()
+
+    def tick(self):
+        self.ticks += 1
+        self.watch()
+        if self.ticks % 40 == 0:
+            self.draw_clock()
+            if self.playing:
+                self.remember(self.playing, self.good, self.duration)
+        if self.full:
+            mouse = self.winfo_pointerxy()
+            over = self.bar.winfo_ismapped() and mouse[1] >= self.bar.winfo_rooty()
+            busy = self.timeline.dragging or self.loudness.dragging or self.paused
+            if mouse != self.mouse or over or busy:
+                self.mouse, self.moved_at = mouse, time.monotonic()
+                if not self.bar.winfo_ismapped():
+                    self.bar.pack(side="bottom", fill="x", before=self.stage, pady=4)
+                    self.video.config(cursor="")
+            elif self.bar.winfo_ismapped() and time.monotonic() - self.moved_at > 5:
+                self.bar.pack_forget()
+                self.video.config(cursor="none")
+        self.after(250, self.tick)
+
+    # ------------------------------------------------------------ Updates
+    def check_update(self):
+        def work():
+            with urlopen(UPDATE + "version_pc.json", timeout=15) as response:
+                return json.load(response)
+
+        def done(info):
+            if int(info.get("version", 0)) > VERSION and messagebox.askyesno(
+                    "Update verfügbar", f"{info.get('info', '')}\n\nJetzt installieren?"):
+                self.install_update()
+
+        self.background(work, done, quiet=True)
+
+    def install_update(self):
+        def work():
+            with urlopen(UPDATE + "pc/iptv_player.py", timeout=60) as response:
+                code = response.read().decode("utf-8")
+            compile(code, "update", "exec")  # nur vollständige Dateien übernehmen
+            UPDATE_FILE.parent.mkdir(exist_ok=True)
+            temp = UPDATE_FILE.with_suffix(".neu")
+            temp.write_text(code, encoding="utf-8")
+            temp.replace(UPDATE_FILE)
+
+        def done(_):
+            messagebox.showinfo("Update", "Das Update ist geladen. KuzansIPTV startet jetzt neu.")
+            self.leave_video()
+            command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, sys.argv[0]]
+            subprocess.Popen(command, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+            self.destroy()
+
+        def failed():
+            messagebox.showerror("Update", "Das Update konnte nicht geladen werden. Versuch es später noch einmal.")
+
+        def run():
+            try:
+                work()
+                self.jobs.put(lambda: done(None))
+            except Exception:
+                self.jobs.put(failed)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def close(self):
+        self.stop()
+        self.destroy()
+
+
+def main():
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    main()
