@@ -1,0 +1,51 @@
+name: iPhone-App bauen
+on:
+  push:
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Werkzeuge und VLC laden
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          pod install --repo-update
+      - name: App fürs iPhone bauen
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -workspace Kuzan.xcworkspace -scheme Kuzan -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning: .*Sources|BUILD" || { tail -40 build.log; exit 1; }
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/Kuzan.app Payload/
+          zip -qry KuzansIPTV.ipa Payload && ls -lh KuzansIPTV.ipa
+      - name: Im Simulator ansehen
+        if: github.ref == 'refs/heads/ios-dev'
+        working-directory: ios
+        run: |
+          set -o pipefail
+          python3 test/mock.py & 
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')][-1])")
+          xcrun simctl boot $UDID && xcrun simctl bootstatus $UDID -b
+          xcodebuild -workspace Kuzan.xcworkspace -scheme Kuzan -configuration Debug -sdk iphonesimulator -destination "id=$UDID" -derivedDataPath sim build > sim.log 2>&1 || { grep error: sim.log; exit 1; }
+          xcrun simctl install $UDID sim/Build/Products/Debug-iphonesimulator/Kuzan.app
+          mkdir shots
+          for s in home browse live film series player pause; do
+            SIMCTL_CHILD_KUZAN_SERVER=http://127.0.0.1:8765 SIMCTL_CHILD_KUZAN_SCREEN=$s xcrun simctl launch --terminate-running-process $UDID de.kuzan.iptv
+            sleep 12
+            xcrun simctl io $UDID screenshot shots/$s.png
+          done
+          sips -Z 1000 shots/*.png >/dev/null
+          cd shots && git init -q && git checkout -q -b ios-shots && git add . && git -c user.name=ci -c user.email=ci@localhost commit -qm Bilder
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ios-shots
+      - name: Zum Herunterladen bereitstellen
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ios >/dev/null 2>&1 || gh release create ios --title "KuzansIPTV für iPhone" --notes "KuzansIPTV.ipa herunterladen und mit Sideloadly aufs iPhone spielen." --latest=false
+          gh release upload ios ios/KuzansIPTV.ipa --clobber
