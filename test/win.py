@@ -8,7 +8,7 @@ from PIL import ImageGrab
 m.CONFIG.write_text(json.dumps({"server":"http://127.0.0.1:8767","user":"demo","pw":"demo","favs":[]}))
 m.UPDATE="http://127.0.0.1:1/"; out=[]
 def say(*a):
-    t=" ".join(map(str,a)); out.append(t); print("::notice::"+t,flush=True)
+    t=" ".join(map(str,a)); out.append(t); print(t,flush=True)
 (R/"shots").mkdir(exist_ok=True)
 app=m.App(); app.minsize(500,400); app.geometry("700x500+150+120")
 app.report_callback_exception=lambda *e:(traceback.print_exception(*e),say("FEHLER",e[1]))
@@ -25,7 +25,7 @@ steps=[(2000,lambda:(say("bildschirm",app.winfo_screenwidth(),app.winfo_screenhe
 (50,lambda:(fake((180,90,640,480)),app.fullscreen())),(1500,lambda:(pos("soll 180 90 640 480"),wiggle(200))),(1000,lambda:(say("osd",app.osd.geometry()),shot("3_versetzt"))),(50,app.fullscreen),(800,lambda:pos("zurueck")),
 (50,lambda:(fake((-1920,0,1920,1080)),app.fullscreen())),(1500,lambda:pos("soll -1920 0 1920 1080")),(50,app.fullscreen),(800,lambda:pos("zurueck")),
 (50,lambda:app.state("zoomed")),(800,lambda:(pos("maximiert"),app.fullscreen())),(1500,lambda:pos("soll -1920 aus maximiert")),(50,app.fullscreen),(800,lambda:(pos("wieder maximiert"),shot("4_fenster"))),
-(50,lambda:(say("fertig"),os._exit(0)))]
+(50,lambda:(print("::notice::"+"%0A".join(out),flush=True),os._exit(0)))]
 def run(i=0):
     d,f=steps[i]
     def go():
