@@ -9,7 +9,7 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from types import SimpleNamespace
 
-VERSION = 8
+VERSION = 9
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -446,7 +446,7 @@ class App(tk.Tk):
             self.background_image = Image.new("RGB", (1280, 720), BG)
         self.style()
         self.subtitles, self.subtitle, self.subtitle_set, self.subtitle_wish = [], None, False, {}
-        self.cc_icons = [ImageTk.PhotoImage(self.draw_cc_icon(color)) for color in ("white", FOCUS)]
+        self.cc_icons = [ImageTk.PhotoImage(self.draw_cc_icon(color)) for color in ("#7a7a7a", "white", FOCUS)]
         self.build_home()
         self.build_browse()
         self.center = Overlay(self, 130, 130, 0.7)
@@ -864,7 +864,9 @@ class App(tk.Tk):
         c.full_button = make(buttons, "⛶ Vollbild", self.fullscreen)
         c.full_button.pack(side="right")
         c.buttons.append(c.full_button)
-        c.cc = make(buttons, "", self.subtitle_menu)  # wird erst bei vorhandenen Untertiteln gezeigt
+        c.cc = make(buttons, "", self.subtitle_menu)
+        c.cc.config(image=self.cc_icons[0])
+        c.cc.pack(side="right", padx=6)
         c.buttons.append(c.cc)
         sound = tk.Frame(master, bg=bg)
         sound.pack(fill="x", pady=(4, 0))
@@ -1469,7 +1471,7 @@ class App(tk.Tk):
         self.player.play()
         self.player.audio_set_volume(int(self.volume * 100))
 
-    # Untertitel: der CC-Knopf erscheint nur, wenn das Video welche mitbringt
+    # Untertitel: der CC-Knopf ist grau ohne Untertitel, weiß bei vorhandenen, blau bei eingeschalteten
     def find_subtitles(self):
         found = subtitle_names(self.player.video_get_spu_description() or [])
         if found and not self.subtitle_set:
@@ -1485,11 +1487,7 @@ class App(tk.Tk):
 
     def show_cc(self):
         for c in self.controls():
-            c.cc.config(image=self.cc_icons[self.subtitle is not None])
-            if self.subtitles and not c.cc.winfo_manager():
-                c.cc.pack(side="right", padx=6)
-            elif not self.subtitles and c.cc.winfo_manager():
-                c.cc.pack_forget()
+            c.cc.config(image=self.cc_icons[0 if not self.subtitles else 1 if self.subtitle is None else 2])
 
     def choose_subtitle(self, id, name):
         if self.player:
@@ -1499,8 +1497,10 @@ class App(tk.Tk):
 
     def subtitle_menu(self):
         menu = tk.Menu(self, tearoff=0, bg=PANEL, fg=TEXT, activebackground=FOCUS, activeforeground="white",
-                       font=("Segoe UI", 12), bd=0)
-        for id, name in [(-1, ""), *self.subtitles]:
+                       disabledforeground=TEXT, font=("Segoe UI", 12), bd=0)
+        if not self.subtitles:
+            menu.add_command(label="Keine Untertitel vorhanden", state="disabled")
+        for id, name in [(-1, ""), *self.subtitles] if self.subtitles else []:
             mark = "●  " if id == (self.subtitle if self.subtitle is not None else -1) else "     "
             menu.add_command(label=mark + (name or "Untertitel aus"),
                              command=lambda i=id, n=name: self.choose_subtitle(i, n))
