@@ -1723,7 +1723,12 @@ class App(tk.Tk):
             if zoomed:
                 self.state("normal")
                 self.update_idletasks()
-            self.before_full = (self.geometry(), zoomed)
+            geometry = self.geometry()
+            x, y = self.winfo_rootx() + self.winfo_width() // 2, self.winfo_rooty() + self.winfo_height() // 2
+            if not (box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3]):
+                # war auf einem anderen Bildschirm maximiert: nach dem Vollbild trotzdem hier bleiben
+                geometry = f"{self.winfo_width()}x{self.winfo_height()}+{box[0] + 40}+{box[1] + 40}"
+            self.before_full = (geometry, zoomed)
             self.attributes("-fullscreen", True)
             self.update_idletasks()
             self.move_to(box)

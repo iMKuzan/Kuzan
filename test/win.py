@@ -23,8 +23,7 @@ steps=[(2000,lambda:(say("bildschirm",app.winfo_screenwidth(),app.winfo_screenhe
 (50,app.toggle_pause),(900,lambda:shot("2_pause")),(50,app.toggle_pause),
 (50,app.fullscreen),(800,lambda:pos("zurueck")),
 (50,lambda:(fake((180,90,640,480)),app.fullscreen())),(1500,lambda:(pos("soll 180 90 640 480"),wiggle(200))),(1000,lambda:(say("osd",app.osd.geometry()),shot("3_versetzt"))),(50,app.fullscreen),(800,lambda:pos("zurueck")),
-(50,lambda:(fake((-1920,0,1920,1080)),app.fullscreen())),(1500,lambda:pos("soll -1920 0 1920 1080")),(50,app.fullscreen),(800,lambda:pos("zurueck")),
-(50,lambda:app.state("zoomed")),(800,lambda:(pos("maximiert"),app.fullscreen())),(1500,lambda:pos("soll -1920 aus maximiert")),(50,app.fullscreen),(800,lambda:(pos("wieder maximiert"),shot("4_fenster"))),
+(50,lambda:(fake((-1920,0,1920,1080)),app.state("zoomed"))),(800,lambda:(pos("maximiert"),app.fullscreen())),(1500,lambda:pos("soll -1920 aus maximiert")),(50,lambda:(setattr(app,"state0",app.before_full),app.fullscreen())),(800,lambda:(say(app.state0),pos("wieder"))),
 (50,lambda:(print("::notice::"+"%0A".join(out),flush=True),os._exit(0)))]
 def run(i=0):
     d,f=steps[i]
