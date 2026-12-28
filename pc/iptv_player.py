@@ -1,4 +1,4 @@
-"""KuzansIPTV für Windows: Xtream-Codes-Player, nur deutsche Inhalte, mit eingebautem VLC."""
+"""KuzansIPTV für Windows: Xtream-Codes-Player, Live-TV deutsch, Filme und Serien deutsch und englisch, mit eingebautem VLC."""
 import base64, hashlib, io, json, math, os, re, subprocess, sys, textwrap, threading, time, webbrowser
 import queue
 import tkinter as tk
@@ -9,7 +9,7 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from types import SimpleNamespace
 
-VERSION = 6
+VERSION = 7
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -29,9 +29,14 @@ CACHE = Path.home() / ".iptv_player_cache"
 UPDATE_FILE = Path.home() / ".kuzan_update" / "iptv_player.py"
 AGENT = "IPTVSmartersPro"
 
-# Nur Deutsch: der Kategoriename muss so beginnen (wie in der Fire-TV-App)
+# Der Kategoriename muss so beginnen (wie in der Fire-TV-App). Englisch gilt nur für Filme und Serien.
 GERMAN = re.compile(r"^(?!.*\(TR\))\W*(?:GERMANY|GERMAN|DEUTSCHLAND|DEUTSCH|DE)(?![A-Za-z])", re.I)
-PREFIX = re.compile(r"^\W*(?:DE|NL|EN)(?![A-Za-z])\s*[^\w\s]+\s*|\s*[\[(|](?:DE|NL|EN)[\])|]\s*$")
+ENGLISH = re.compile(r"^(?!.*\(TR\))\W*(?:ENGLISH|ENGLISCH|ENGLAND|ENG|EN|USA|US|UK)(?![A-Za-z])", re.I)
+PREFIX = re.compile(r"^\W*(?:DE|NL|ENG|EN|USA|US|UK)(?![A-Za-z])\s*[^\w\s]+\s*|\s*[\[(|](?:DE|NL|EN)[\])|]\s*$")
+EN_TAG = "  ·  EN"  # steht hinter jedem englischen Titel
+LANGUAGES = {"german": "Deutsch", "english": "Englisch", "french": "Französisch", "spanish": "Spanisch",
+             "italian": "Italienisch", "turkish": "Türkisch", "dutch": "Niederländisch", "polish": "Polnisch",
+             "russian": "Russisch", "arabic": "Arabisch", "portuguese": "Portugiesisch"}
 
 BG, PANEL, ICE, ACCENT, FOCUS = "#0a1422", "#101f33", "#9fe3ff", "#2d6f9e", "#1ea4e4"
 TEXT, MUTED, HEART, GREEN = "#e6f4ff", "#7f93ab", "#ff3355", "#5dff9a"
@@ -279,6 +284,27 @@ def clean(name):
     return PREFIX.sub("", str(name)).strip() or str(name)
 
 
+def is_english(e):
+    return any(str(e.get(k) or "").endswith(EN_TAG) for k in ("raw", "name", "show_name"))
+
+
+def subtitle_names(tracks):
+    """Aus „Track 1 - [German]“ wird „Deutsch“; doppelte Namen bekommen eine Nummer."""
+    out, used = [], {}
+    for id, name in tracks:
+        name = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)
+        if id < 0:
+            continue
+        found = re.match(r"(.*?)\s*-?\s*\[(.+)\]\s*$", name)
+        extra, label = (found[1], found[2]) if found else ("", name)
+        label = LANGUAGES.get(label.lower(), label)
+        if extra and not re.match(r"(?:Track|Spur|Untertitel|Subtitle)\s*\d*$", extra, re.I):
+            label += f" ({extra})"
+        used[label] = used.get(label, 0) + 1
+        out.append((id, label if used[label] == 1 else f"{label} {used[label]}"))
+    return out
+
+
 def item(kind, id, name, ext="mp4", img="", plot="", **more):
     return dict(kind=kind, id=str(id), name=clean(name), ext=ext or "mp4",
                 img=img or "", plot=plot or "", **more)
@@ -419,6 +445,8 @@ class App(tk.Tk):
         except OSError:
             self.background_image = Image.new("RGB", (1280, 720), BG)
         self.style()
+        self.subtitles, self.subtitle, self.subtitle_set, self.subtitle_wish = [], None, False, {}
+        self.cc_icons = [ImageTk.PhotoImage(self.draw_cc_icon(color)) for color in ("white", FOCUS)]
         self.build_home()
         self.build_browse()
         self.center = Overlay(self, 130, 130, 0.7)
@@ -710,24 +738,34 @@ class App(tk.Tk):
 
     def fetch_list(self, cfg, kind):
         type = KINDS[kind]
-        file = CACHE / f"{type}-de.json"
+        file = CACHE / f"{type}-2.json"
         try:
             return json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
         found = self.api(cfg, f"get_{type}_categories")
-        cats = [[str(c["category_id"]), clean(c["category_name"])] for c in found
-                if GERMAN.match(str(c.get("category_name") or ""))]
+        cats, english = [], []
+        for c in found:
+            id, name = str(c["category_id"]), str(c.get("category_name") or "")
+            if GERMAN.match(name):
+                cats.append([id, clean(name)])
+            elif type != "live" and ENGLISH.match(name):
+                english.append([id, "EN · " + clean(name)])
+        cats += english  # erst alles Deutsche, dann Englisch
         if not cats:
             examples = " | ".join(str(c.get("category_name")) for c in found[:6])
-            raise ValueError(f"Keine deutsche Kategorie gefunden. Beim Anbieter heißen sie z. B.: {examples}")
-        ids = {c[0] for c in cats}
+            raise ValueError(f"Keine passende Kategorie gefunden. Beim Anbieter heißen sie z. B.: {examples}")
+        ids, foreign = {c[0] for c in cats}, {c[0] for c in english}
         raw = self.api(cfg, "get_series" if type == "series" else f"get_{type}_streams")
         rows = [[str(r.get("category_id")), str(r.get("series_id" if type == "series" else "stream_id")),
                  str(r.get("name") or "?"), r.get("container_extension") or "mp4",
                  "" if type == "live" else r.get("cover" if type == "series" else "stream_icon") or "",
                  str(r.get("plot") or "")[:600]]
                 for r in raw if str(r.get("category_id")) in ids]
+        for row in rows:
+            if row[0] in foreign:
+                row[2] = clean(row[2]) + EN_TAG
+        rows.sort(key=lambda row: row[0] in foreign)
         if rows:
             file.write_text(json.dumps([cats, rows]), encoding="utf-8")
         return [cats, rows]
@@ -826,6 +864,8 @@ class App(tk.Tk):
         c.full_button = make(buttons, "⛶ Vollbild", self.fullscreen)
         c.full_button.pack(side="right")
         c.buttons.append(c.full_button)
+        c.cc = make(buttons, "", self.subtitle_menu)  # wird erst bei vorhandenen Untertiteln gezeigt
+        c.buttons.append(c.cc)
         sound = tk.Frame(master, bg=bg)
         sound.pack(fill="x", pady=(4, 0))
         tk.Label(sound, text="🔊", bg=label_bg, fg="white", padx=4).pack(side="left")
@@ -870,6 +910,8 @@ class App(tk.Tk):
     def target(self, event):
         c = self.full_controls
         for widget in (*c.buttons, c.timeline, c.loudness):
+            if not widget.winfo_ismapped():
+                continue
             x, y = event.x_root - widget.winfo_rootx(), event.y_root - widget.winfo_rooty()
             if 0 <= x < widget.winfo_width() and 0 <= y < widget.winfo_height():
                 return widget
@@ -914,6 +956,16 @@ class App(tk.Tk):
 
     def controls(self):
         return self.controls_below, self.full_controls
+
+    @staticmethod
+    def draw_cc_icon(color):
+        """Kästchen mit CC."""
+        image = Image.new("RGBA", (240, 176), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((8, 8, 231, 167), 30, outline=color, width=14)
+        for x in (46, 130):
+            draw.arc((x, 52, x + 66, 124), 50, 310, fill=color, width=15)
+        return image.resize((30, 22), Image.LANCZOS)
 
     @staticmethod
     def draw_shrink_icon():
@@ -962,8 +1014,10 @@ class App(tk.Tk):
     def fill(self):
         cats, rows = self.data[self.kind]
         live = self.kind == "Live-TV"
-        self.names = ([] if live else ["recent"]) + [None] + [c[0] for c in cats]
-        labels = ([] if live else ["▶ Zuletzt angesehen"]) + ["Alle (DE)"] + [c[1] for c in cats]
+        both = {c[1].startswith("EN · ") for c in cats} == {True, False}
+        self.names = ([] if live else ["recent"]) + [None] + (["de", "en"] if both else []) + [c[0] for c in cats]
+        labels = (([] if live else ["▶ Zuletzt angesehen"]) + ["Alle"]
+                  + (["Alle deutschen", "Alle englischen"] if both else []) + [c[1] for c in cats])
         self.cats.delete(0, "end")
         self.cats.insert("end", *labels)
         start = 0
@@ -974,6 +1028,9 @@ class App(tk.Tk):
 
     def entries(self, category=None):
         rows = self.data[self.kind][1]
+        if category in ("de", "en"):
+            rows = [r for r in rows if r[2].endswith(EN_TAG) == (category == "en")]
+            category = None
         return [item(self.kind, r[1], r[2], r[3], r[4], r[5]) for r in rows if category in (None, r[0])]
 
     def pick_category(self):
@@ -1228,7 +1285,8 @@ class App(tk.Tk):
         if match:
             webbrowser.open("https://www.youtube.com/watch?v=" + match[1])
         else:
-            webbrowser.open("https://www.youtube.com/results?search_query=" + quote(title + " Trailer deutsch"))
+            webbrowser.open("https://www.youtube.com/results?search_query=" + quote(
+                title.replace(EN_TAG, "") + (" Trailer" if title.endswith(EN_TAG) else " Trailer deutsch")))
 
     def start_from_page(self, e, from_start=False):
         if from_start:
@@ -1393,8 +1451,10 @@ class App(tk.Tk):
         self.release_player()
         self.paused, self.moved, self.broken, self.last_time = False, False, 0, 0
         self.last_move = self.connected = time.monotonic()
+        self.subtitles, self.subtitle, self.subtitle_set = [], None, False
+        self.show_cc()
         self.player = self.vlc.media_player_new()
-        options = [":network-caching=6000", f":http-user-agent={AGENT}", ":audio-language=deu,ger,de"]
+        options = [":network-caching=6000", f":http-user-agent={AGENT}", ":audio-language=" + ("eng,en" if is_english(self.playing) else "deu,ger,de")]
         if self.good and self.playing["kind"] != "Live-TV":
             options.append(f":start-time={self.good / 1000:.0f}")
         self.player.set_media(self.vlc.media_new(self.url, *options))
@@ -1409,6 +1469,47 @@ class App(tk.Tk):
         self.player.play()
         self.player.audio_set_volume(int(self.volume * 100))
 
+    # Untertitel: der CC-Knopf erscheint nur, wenn das Video welche mitbringt
+    def find_subtitles(self):
+        found = subtitle_names(self.player.video_get_spu_description() or [])
+        if found and not self.subtitle_set:
+            self.subtitle_set = True
+            wanted = self.subtitle_wish.get(is_english(self.playing))  # gilt auch für die nächste Folge
+            if wanted is not None:
+                self.player.video_set_spu(next((id for id, name in found if name == wanted), -1))
+        on = self.player.video_get_spu()
+        chosen = on if any(id == on for id, _ in found) else None
+        if (found, chosen) != (self.subtitles, self.subtitle):
+            self.subtitles, self.subtitle = found, chosen
+            self.show_cc()
+
+    def show_cc(self):
+        for c in self.controls():
+            c.cc.config(image=self.cc_icons[self.subtitle is not None])
+            if self.subtitles and not c.cc.winfo_manager():
+                c.cc.pack(side="right", padx=6)
+            elif not self.subtitles and c.cc.winfo_manager():
+                c.cc.pack_forget()
+
+    def choose_subtitle(self, id, name):
+        if self.player:
+            self.subtitle_wish[is_english(self.playing)] = name
+            self.player.video_set_spu(id)
+            self.find_subtitles()
+
+    def subtitle_menu(self):
+        menu = tk.Menu(self, tearoff=0, bg=PANEL, fg=TEXT, activebackground=FOCUS, activeforeground="white",
+                       font=("Segoe UI", 12), bd=0)
+        for id, name in [(-1, ""), *self.subtitles]:
+            mark = "●  " if id == (self.subtitle if self.subtitle is not None else -1) else "     "
+            menu.add_command(label=mark + (name or "Untertitel aus"),
+                             command=lambda i=id, n=name: self.choose_subtitle(i, n))
+        button = self.controls()[self.full].cc
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() - 34 * (len(self.subtitles) + 1))
+        finally:
+            menu.grab_release()
+
     def release_player(self):
         old, self.player = self.player, None
         if old:
@@ -1420,6 +1521,8 @@ class App(tk.Tk):
             self.remember(self.playing, self.good, self.duration)
         self.playing = None
         self.paused = False
+        self.subtitles, self.subtitle = [], None
+        self.show_cc()
         self.release_player()
         self.center.hide()
         self.banner.hide()
@@ -1495,6 +1598,8 @@ class App(tk.Tk):
         if self.paused:
             self.last_move = now
         net = online()
+        if self.ticks % 4 == 0 and state in (vlc.State.Playing, vlc.State.Paused):
+            self.find_subtitles()
         if state == vlc.State.Playing and self.player.audio_get_volume() not in (-1, int(self.volume * 100)):
             self.player.audio_set_volume(int(self.volume * 100))
         if state == vlc.State.Ended and not self.broken:
