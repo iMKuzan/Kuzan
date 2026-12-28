@@ -1,0 +1,27 @@
+name: PC-Test
+on:
+  push:
+    branches: [pc-test]
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env: {PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - shell: pwsh
+        run: |
+          choco install vlc -y --no-progress | Select-Object -Last 2
+          python -m pip install -q python-vlc pillow
+          Start-Process python -ArgumentList "test/mock7.py" -NoNewWindow
+          Start-Sleep 2
+          python test/win.py
+      - if: always()
+        shell: bash
+        run: |
+          cd test/shots && git init -q && git checkout -q -b pc-shots && git add . && git -c user.name=ci -c user.email=ci@localhost commit -qm Bilder
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" pc-shots

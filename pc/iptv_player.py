@@ -9,7 +9,7 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from types import SimpleNamespace
 
-VERSION = 7
+VERSION = 8
 UPDATE = "https://raw.githubusercontent.com/iMKuzan/Kuzan/HEAD/"
 
 BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -1687,8 +1687,53 @@ class App(tk.Tk):
             self.hide_osd()
             self.video.config(cursor="")
             self.panel()
-        self.attributes("-fullscreen", self.full)
+        self.fill_screen(self.full)
         self.video.focus_set()
+
+    def monitor(self):
+        """Lage und Größe des Bildschirms, auf dem das Fenster gerade ist (nur Windows)."""
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("full", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+        user32 = ctypes.WinDLL("user32")
+        user32.MonitorFromWindow.argtypes, user32.MonitorFromWindow.restype = [wintypes.HWND, wintypes.DWORD], wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Info)]
+        info = Info(size=ctypes.sizeof(Info))
+        user32.GetMonitorInfoW(user32.MonitorFromWindow(int(self.frame(), 16), 2), ctypes.byref(info))
+        box = info.full
+        return box.left, box.top, box.right - box.left, box.bottom - box.top
+
+    def move_to(self, box):
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32")
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *[ctypes.c_int] * 4, wintypes.UINT]
+        user32.SetWindowPos(int(self.frame(), 16), None, *box, 0x0014)  # Reihenfolge und Fokus lassen
+
+    def fill_screen(self, on):
+        """Vollbild auf dem Bildschirm, auf dem das Fenster ist. Tk allein nähme immer den Hauptbildschirm."""
+        if os.name != "nt":
+            return self.attributes("-fullscreen", on)
+        if on:
+            box = self.monitor()
+            zoomed = self.state() == "zoomed"
+            if zoomed:
+                self.state("normal")
+                self.update_idletasks()
+            self.before_full = (self.geometry(), zoomed)
+            self.attributes("-fullscreen", True)
+            self.update_idletasks()
+            self.move_to(box)
+        else:
+            self.attributes("-fullscreen", False)
+            geometry, zoomed = self.before_full
+            self.geometry(geometry)
+            self.update_idletasks()
+            if zoomed:
+                self.state("zoomed")
 
     def back(self):
         if self.full:
